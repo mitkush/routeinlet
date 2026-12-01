@@ -67,7 +67,20 @@ path, email and other unneeded metadata are not retained in the profile.
 The initial `report.json` says `not_run`. Local initialization is not verification
 of the credential signature or account association.
 
+Initialization leaves two copies of the same Codex credentials, including the
+refresh token. Never start the connector on `~/routeinlet-siwc-fresh-login`;
+keep it inactive throughout qualification. Once qualification is finished,
+delete that temporary fresh-login directory, retaining the qualification profile
+privately if needed. Deleting the local copy does not revoke the credentials.
+Do not delete or change your separate working pilot.
+
 ## Run the SIWC sign-in check
+
+Run this immediately after the fresh login and initialization. The copied Codex
+ID token must still be valid; this tool never refreshes it. If it expires, obtain
+a fresh isolated login and initialize a new qualification profile using two new
+directory names. Expiry can produce `outer_identity_unverified`, although that
+code also covers other identity-verification failures.
 
 This command performs real authorization. Open its printed URL in a browser on
 **the same computer**, review the requested consent and sign in with the intended
@@ -135,7 +148,7 @@ file tampering.
 | `account_binding_or_save_failed` | Signed subject/workspace claims differed or were absent, the selected credential changed, or saving failed. Inspect profile access and retain the failed result for review. |
 | `signin_busy_or_interrupted` | Another attempt owns `.signin-active`, or a killed process left it behind. Finish the active attempt; after a crash use a new profile rather than deleting the marker blindly. |
 
-A normal Ctrl-C or timeout closes the callback listener and releases the active
+A normal Ctrl-C, SIGTERM (`kill`), or timeout closes the callback listener and releases the active
 marker. A hard crash can leave an `in_progress` report; that is not a pass.
 After success, retain the profile as evidence rather than signing in again.
 
