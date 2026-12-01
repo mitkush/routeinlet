@@ -40,6 +40,14 @@ detector on Linux and macOS. The full Linux
 suite runs with `-p 1` to avoid competing package builds/tests during upstream
 20ms timing assertions; those thresholds remain unchanged.
 
+The fifth patch adds a standalone `siwc-qualify` executable for isolated,
+authorization-only qualification. It initializes a new private profile from a
+fresh Codex login, verifies the new grant and signed account association, and
+writes an allowlisted report. It does not load the proxy server, stores, `.env`
+files or refresh workers, and cannot dispatch inference. See the
+[qualification guide](../../docs/SIWC_Qualification.md) for commands and report
+limits. Live compatibility is still unverified until the owner runs this flow.
+
 ## Verification
 
 - Use `coreos/go-oidc/v3 v3.16.0` and `go-jose/v4 v4.1.3`.
@@ -75,6 +83,7 @@ sh scripts/prepare-siwc-connector.sh "$HOME/routeinlet-siwc-review"
   go test -race ./internal/api/handlers/management -run SIWC -count=1 &&
   go test -race ./sdk/cliproxy/auth -run '^TestBindCodexSIWC' -count=1 &&
   go test -p 1 ./... -count=1 -timeout=15m &&
+  go build -o siwc-qualify ./cmd/siwc-qualify &&
   go build -o cli-proxy-api ./cmd/server
 )
 ```

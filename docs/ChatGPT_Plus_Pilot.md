@@ -127,3 +127,10 @@ Before adding SIWC to this pilot:
 - Repeat the isolated owner-account pilot with the funding checks above. Record consent, actual inference, attempt counts, expiry/refresh behavior, and account-side allowance evidence. Keep these results pending until observed.
 
 SIWC availability in the dependency is not evidence that this RouteInlet pilot has completed that flow or established included-allowance funding.
+
+## Isolated SIWC sign-in qualification
+
+Use [SIWC qualification](SIWC_Qualification.md) to check the patched consent flow
+in a separate private profile. This checks sign-in and signed account association
+only; it stops before model listing or inference and retains unverified funding.
+The recorded Codex-login pilot remains separate.
