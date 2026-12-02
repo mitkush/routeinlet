@@ -1,0 +1,268 @@
+diff --git a/internal/auth/codex/siwc_binding.go b/internal/auth/codex/siwc_binding.go
+index 3c9241b..f045bb9 100644
+--- a/internal/auth/codex/siwc_binding.go
++++ b/internal/auth/codex/siwc_binding.go
+@@ -107,6 +107,11 @@ func (o *CodexAuth) PrepareSIWCBinding(ctx context.Context, metadata map[string]
+ 	return b, nil
+ }
+ 
++// siwcBindingFailure carries only a fixed diagnostic code, never claim values.
++type siwcBindingFailure string
++
++func (e siwcBindingFailure) Error() string { return string(e) }
++
+ // Check must run inside the credential's write lock against its latest contents.
+ // Refreshes/rebindings during authorization invalidate the attempt, rather than
+ // allowing a late callback to replace newer credentials. Unrelated fields survive.
+@@ -114,21 +119,30 @@ func (b *SIWCBinding) Check(ctx context.Context, metadata map[string]any, tokens
+ 	if ctx.Err() != nil {
+ 		return ctx.Err()
+ 	}
+-	if b == nil || tokens == nil || tokens.Issuer != b.issuer || tokens.Subject != b.subject ||
+-		tokens.ClientID == "" || tokens.ClientID == SIWCDynamicClientID ||
+-		(b.clientID != "" && tokens.ClientID != b.clientID) {
+-		return errSIWCIdentity
++	if b == nil || tokens == nil {
++		return siwcBindingFailure("binding_identity_missing")
++	}
++	if tokens.Issuer != b.issuer {
++		return siwcBindingFailure("binding_issuer_mismatch")
++	}
++	if tokens.Subject != b.subject {
++		return siwcBindingFailure("binding_subject_mismatch")
+ 	}
+-	if b.first && tokens.AccountID != b.accountID {
+-		return errSIWCIdentity
++	if tokens.ClientID == "" || tokens.ClientID == SIWCDynamicClientID || (b.clientID != "" && tokens.ClientID != b.clientID) {
++		return siwcBindingFailure("binding_client_mismatch")
+ 	}
+-	// A signed workspace claim, when supplied on reauthorization, cannot change.
+-	if tokens.AccountID != "" && tokens.AccountID != b.accountID {
+-		return errSIWCIdentity
++	if b.first && tokens.AccountID == "" {
++		return siwcBindingFailure("binding_workspace_missing")
++	}
++	if (b.first || tokens.AccountID != "") && tokens.AccountID != b.accountID {
++		return siwcBindingFailure("binding_workspace_mismatch")
+ 	}
+ 	baseline, errBaseline := siwcBindingBaseline(metadata)
+-	if errBaseline != nil || baseline != b.baseline {
+-		return errors.New("SIWC binding target changed; start a new binding")
++	if errBaseline != nil {
++		return siwcBindingFailure("binding_selection_unreadable")
++	}
++	if baseline != b.baseline {
++		return siwcBindingFailure("binding_selection_changed")
+ 	}
+ 	return nil
+ }
+diff --git a/internal/auth/codex/siwc_qualification.go b/internal/auth/codex/siwc_qualification.go
+index ac8e32e..8e068ef 100644
+--- a/internal/auth/codex/siwc_qualification.go
++++ b/internal/auth/codex/siwc_qualification.go
+@@ -71,7 +71,7 @@ func qualificationMetadata(raw []byte) (map[string]any, error) {
+ 
+ func qualificationReport(result, reason string) map[string]any {
+ 	return map[string]any{
+-		"schema": 1, "result": result, "reason": reason, "recorded_at": time.Now().UTC().Format(time.RFC3339),
++		"schema": 2, "qualification_revision": "binding-diagnostics-v1", "result": result, "reason": reason, "recorded_at": time.Now().UTC().Format(time.RFC3339),
+ 		"connector_revision": "9a8ca1b577ef8573c5ccf108450b93ed57716cc4",
+ 		"checks":             map[string]any{"outer_identity": "not_checked", "registration_callback": "not_checked", "verified_grant": "not_checked", "account_binding": "not_checked"},
+ 		"consent_ui":         "not_observed", "inference": "not_run", "funding": "unverified", "refresh": "not_tested",
+@@ -272,36 +272,24 @@ func runSIWCQualification(ctx context.Context, profile string, auth *CodexAuth,
+ 			return finish("token_exchange_scope_or_identity_failed")
+ 		}
+ 		checks["verified_grant"] = "passed"
++		enteredLock := false
+ 		err = WithFileLock(credential, func() error {
+-			latest, err := privateQualificationFile(credential)
+-			if err != nil {
+-				return err
+-			}
+-			current, err := qualificationMetadata(latest)
+-			if err != nil {
+-				return err
+-			}
+-			if err = binding.Check(ctx, current, tokens); err != nil {
+-				return err
+-			}
+-			binding.BindAccount(tokens)
+-			current["siwc"] = tokens.ToMap()
+-			current["use_siwc"] = true
+-			if WriteJSONFileAtomic(credential, current) != nil {
+-				return qualificationError("credential_save_failed")
+-			}
+-			return nil
++			enteredLock = true
++			return saveQualificationBinding(ctx, credential, binding, tokens, WriteJSONFileAtomic)
+ 		})
+ 		if err != nil {
+ 			checks["account_binding"] = "failed"
+-			return finish("account_binding_or_save_failed")
++			if !enteredLock {
++				return finish("credential_lock_failed")
++			}
++			return finish(qualificationBindingReason(err))
+ 		}
+ 		checks["account_binding"] = "passed"
+ 		return finish("signin_qualified")
+ 	}()
+ 	// Never surface arbitrary filesystem paths, token bodies, or identity claims.
+ 	if err != nil {
+-		for _, code := range []string{"report_write_failed", "private_credential_required", "invalid_codex_credential", "incomplete_codex_credential", "fresh_codex_login_required", "outer_identity_unverified", "host_state_failed", "attempt_creation_failed", "cancelled_or_timed_out", "callback_unavailable", "callback_state_mismatch", "consent_not_completed", "issued_registration_missing", "token_exchange_scope_or_identity_failed", "account_binding_or_save_failed"} {
++		for _, code := range []string{"report_write_failed", "private_credential_required", "invalid_codex_credential", "incomplete_codex_credential", "fresh_codex_login_required", "outer_identity_unverified", "host_state_failed", "attempt_creation_failed", "cancelled_or_timed_out", "callback_unavailable", "callback_state_mismatch", "consent_not_completed", "issued_registration_missing", "token_exchange_scope_or_identity_failed", "account_binding_or_save_failed", "credential_lock_failed", "credential_read_failed", "credential_invalid", "credential_save_failed", "binding_identity_missing", "binding_issuer_mismatch", "binding_subject_mismatch", "binding_client_mismatch", "binding_workspace_missing", "binding_workspace_mismatch", "binding_selection_unreadable", "binding_selection_changed"} {
+ 			if err.Error() == code {
+ 				return qualificationError(code)
+ 			}
+@@ -311,6 +299,40 @@ func runSIWCQualification(ctx context.Context, profile string, auth *CodexAuth,
+ 	return nil
+ }
+ 
++// The caller holds the credential lock for reading, checking, and atomic saving.
++func saveQualificationBinding(ctx context.Context, credential string, binding *SIWCBinding, tokens *CodexSIWCTokenData, save func(string, map[string]any) error) error {
++	raw, err := privateQualificationFile(credential)
++	if err != nil {
++		return qualificationError("credential_read_failed")
++	}
++	current, err := qualificationMetadata(raw)
++	if err != nil {
++		return qualificationError("credential_invalid")
++	}
++	if err = binding.Check(ctx, current, tokens); err != nil {
++		return err
++	}
++	binding.BindAccount(tokens)
++	current["siwc"], current["use_siwc"] = tokens.ToMap(), true
++	if save(credential, current) != nil {
++		return qualificationError("credential_save_failed")
++	}
++	return nil
++}
++
++func qualificationBindingReason(err error) string {
++	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++		return "cancelled_or_timed_out"
++	}
++	// Allowlist also protects against future errors containing paths or claims.
++	for _, code := range []string{"credential_read_failed", "credential_invalid", "credential_save_failed", "binding_identity_missing", "binding_issuer_mismatch", "binding_subject_mismatch", "binding_client_mismatch", "binding_workspace_missing", "binding_workspace_mismatch", "binding_selection_unreadable", "binding_selection_changed"} {
++		if err != nil && err.Error() == code {
++			return code
++		}
++	}
++	return "account_binding_or_save_failed"
++}
++
+ func qualificationCallback(ctx context.Context, authURL string, output io.Writer) (*OAuthResult, error) {
+ 	listener, err := listenQualificationCallback("127.0.0.1:1455")
+ 	if err != nil {
+diff --git a/internal/auth/codex/siwc_qualification_test.go b/internal/auth/codex/siwc_qualification_test.go
+index 59c6275..222f5c2 100644
+--- a/internal/auth/codex/siwc_qualification_test.go
++++ b/internal/auth/codex/siwc_qualification_test.go
+@@ -92,7 +92,7 @@ func TestSIWCQualificationInitIsolation(t *testing.T) {
+ func TestSIWCQualificationSignedFlow(t *testing.T) {
+ 	key := siwctest.NewKey(t)
+ 	other := siwctest.NewKey(t)
+-	for _, mode := range []string{"success", "outer expired", "outer tampered", "state mismatch", "missing registration", "placeholder registration", "denied", "cancelled", "token response secret", "missing scope", "bad signature", "bad nonce", "changed subject", "missing account", "changed account", "stale selection"} {
++	for _, mode := range []string{"success", "outer expired", "outer tampered", "state mismatch", "missing registration", "placeholder registration", "denied", "cancelled", "token response secret", "missing scope", "bad signature", "bad nonce", "changed subject", "missing account", "changed account", "stale selection", "lock failure"} {
+ 		t.Run(mode, func(t *testing.T) {
+ 			profile, source, original := qualificationFixture(t, key)
+ 			credential := filepath.Join(profile, "auth", qualificationCredential)
+@@ -188,6 +188,10 @@ func TestSIWCQualificationSignedFlow(t *testing.T) {
+ 					result.Error = "private-error-body"
+ 				case "cancelled":
+ 					cancel()
++				case "lock failure":
++					if err := os.Mkdir(credential+".lock", 0700); err != nil {
++						t.Fatal(err)
++					}
+ 				case "stale selection":
+ 					doc := ojson.NewDoc(before)
+ 					_ = doc.Set("access_token", "changed-secret")
+@@ -216,6 +220,23 @@ func TestSIWCQualificationSignedFlow(t *testing.T) {
+ 			if readErr != nil {
+ 				t.Fatal(readErr)
+ 			}
++			if ojson.GetBytes(report, "schema").Int() != 2 || ojson.GetBytes(report, "qualification_revision").String() != "binding-diagnostics-v1" {
++				t.Fatal("missing diagnostic revision")
++			}
++			for _, check := range []string{"outer_identity", "registration_callback", "verified_grant", "account_binding"} {
++				if ojson.GetBytes(report, "checks."+check).String() == "" {
++					t.Fatal("missing report check")
++				}
++			}
++			reasons := map[string]string{"changed subject": "binding_subject_mismatch", "missing account": "binding_workspace_missing", "changed account": "binding_workspace_mismatch", "stale selection": "binding_selection_changed", "success": "signin_qualified", "lock failure": "credential_lock_failed"}
++			if want := reasons[mode]; want != "" {
++				if ojson.GetBytes(report, "reason").String() != want {
++					t.Fatalf("wrong reason for %s", mode)
++				}
++				if ojson.GetBytes(report, "checks.verified_grant").String() != "passed" {
++					t.Fatal("verified grant not reported")
++				}
++			}
+ 			text := string(report)
+ 			if err != nil {
+ 				text += err.Error()
+@@ -425,3 +446,62 @@ func TestSIWCQualificationCallbackRefusesExistingListeners(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestQualificationBindingPersistenceReasons(t *testing.T) {
++	for _, mode := range []string{"read", "invalid", "save", "success"} {
++		t.Run(mode, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "credential.json")
++			metadata := map[string]any{"type": "codex", "account_id": "synthetic-account", "id_token": "synthetic-id", "access_token": "synthetic-access", "refresh_token": "synthetic-refresh"}
++			baseline, err := siwcBindingBaseline(metadata)
++			if err != nil {
++				t.Fatal(err)
++			}
++			b := &SIWCBinding{issuer: siwcIssuer, subject: "synthetic-subject", accountID: "synthetic-account", baseline: baseline, first: true}
++			tokens := &CodexSIWCTokenData{Issuer: siwcIssuer, Subject: "synthetic-subject", AccountID: "synthetic-account", ClientID: "synthetic-client"}
++			if mode != "read" {
++				if err := WriteJSONFileAtomic(path, metadata); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if mode == "invalid" {
++				if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			before, _ := os.ReadFile(path)
++			calls := 0
++			err = WithFileLock(path, func() error {
++				return saveQualificationBinding(context.Background(), path, b, tokens, func(p string, data map[string]any) error {
++					calls++
++					if mode == "save" {
++						return errors.New("private path and provider secret")
++					}
++					return WriteJSONFileAtomic(p, data)
++				})
++			})
++			if mode == "success" {
++				if err != nil || calls != 1 {
++					t.Fatal("valid binding failed")
++				}
++				return
++			}
++			want := map[string]string{"read": "credential_read_failed", "invalid": "credential_invalid", "save": "credential_save_failed"}[mode]
++			if qualificationBindingReason(err) != want {
++				t.Fatal("wrong persistence reason")
++			}
++			after, _ := os.ReadFile(path)
++			if !bytes.Equal(before, after) {
++				t.Fatal("failed save changed credential")
++			}
++			if mode != "save" && calls != 0 {
++				t.Fatal("saved invalid credential")
++			}
++		})
++	}
++	if qualificationBindingReason(errors.New("secret-value")) != "account_binding_or_save_failed" {
++		t.Fatal("unknown error exposed")
++	}
++	if qualificationBindingReason(context.Canceled) != "cancelled_or_timed_out" {
++		t.Fatal("cancellation misclassified")
++	}
++}

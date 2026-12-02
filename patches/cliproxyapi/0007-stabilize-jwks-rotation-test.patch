@@ -1,0 +1,39 @@
+diff --git a/internal/auth/codex/siwc_id_token_test.go b/internal/auth/codex/siwc_id_token_test.go
+index 43215c3..5cdb039 100644
+--- a/internal/auth/codex/siwc_id_token_test.go
++++ b/internal/auth/codex/siwc_id_token_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
++	"runtime"
+ 	"strings"
+ 	"sync/atomic"
+ 	"testing"
+@@ -178,8 +179,24 @@ func TestSIWCJWKSCacheRotationAndFailure(t *testing.T) {
+ 	}
+ 	keys.Store(siwctest.JWKS(t, key2, "two"))
+ 	token.IDToken = siwctest.Token(t, key2, "two", "oaiapp_test", "nonce", nil)
+-	if errVerify := auth.verifySIWCIDToken(context.Background(), token, "nonce"); errVerify != nil || requests.Load() != 2 {
+-		t.Fatalf("key rotation failed: %v", errVerify)
++	// go-oidc v3.16.0 closes the completed fetch's done channel before
++	// publishing cachedKeys and clearing inflight. An immediate unknown-kid
++	// lookup may therefore reuse the first fetch's old keys. Allow only that
++	// transition; once a second fetch occurs, any verification error is fatal.
++	rotationCtx, stopRotation := context.WithTimeout(context.Background(), 5*time.Second)
++	defer stopRotation()
++	for {
++		errVerify := auth.verifySIWCIDToken(rotationCtx, token, "nonce")
++		if errVerify == nil {
++			if requests.Load() != 2 {
++				t.Fatal("rotation did not fetch exactly once")
++			}
++			break
++		}
++		if requests.Load() != 1 || rotationCtx.Err() != nil {
++			t.Fatalf("key rotation failed: %v", errVerify)
++		}
++		runtime.Gosched()
+ 	}
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	cancel()
