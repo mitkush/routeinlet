@@ -27,7 +27,7 @@ sh scripts/prepare-siwc-connector.sh "$HOME/routeinlet-siwc-qualification-build"
 )
 ```
 
-The script applies patches 0001–0007 to the pinned connector commit. Keep that
+The script applies patches 0001–0008 to the pinned connector commit. Keep that
 prepared checkout with the binaries. Do not replace the working pilot binary.
 
 ## Obtain a fresh login and initialize the test profile
@@ -182,3 +182,6 @@ fixed reason codes for binding, lock, read, and save failures. See
 [the isolated re-test commands and reason table](SIWC_Binding_Diagnostics.md).
 The four checks, including `verified_grant`, are always present. Do not infer
 a specific identity mismatch from a schema-1 aggregate failure.
+
+For a deliberately separate SIWC identity, see [standalone qualification](SIWC_Standalone_Qualification.md).
+That result does not qualify or repair Codex-to-SIWC binding.

@@ -71,10 +71,11 @@ jobs:
       - name: Vet, build, and race-test SIWC paths
         working-directory: ${{ runner.temp }}/siwc-connector
         run: |
-          go vet ./internal/auth/codex ./internal/cmd ./internal/api/handlers/management ./sdk/cliproxy/auth ./cmd/siwc-qualify
+          go vet ./internal/auth/codex ./internal/cmd ./internal/api/handlers/management ./sdk/cliproxy/auth ./cmd/siwc-qualify ./cmd/siwc-standalone-qualify
           go build -o test-output ./cmd/server
           go build -o test-qualification ./cmd/siwc-qualify
-          rm test-output test-qualification
+          go build -o test-standalone ./cmd/siwc-standalone-qualify
+          rm test-output test-qualification test-standalone
           go test -race ./internal/auth/codex ./internal/cmd -count=1 -timeout=15m
           # The full management suite has an upstream xAI fixture cleanup race.
           # Race-check all SIWC cases; the full suite still runs below without -race.
@@ -82,7 +83,7 @@ jobs:
           go test -race ./sdk/cliproxy/auth -run '^TestBindCodexSIWC' -count=1 -timeout=15m
       - name: Test isolated qualification and binding diagnostics offline
         working-directory: ${{ runner.temp }}/siwc-connector
-        run: go test -race ./internal/auth/codex ./cmd/siwc-qualify -run 'Qualification|UsageCannot|InitializationDoesNot' -count=10 -timeout=5m
+        run: go test -race ./internal/auth/codex ./cmd/siwc-qualify ./cmd/siwc-standalone-qualify -run 'Qualification|UsageCannot|InitializationDoesNot|StandaloneCLI' -count=10 -timeout=5m
       - name: Stress JWKS cache rotation offline
         working-directory: ${{ runner.temp }}/siwc-connector
         run: go test -race ./internal/auth/codex -run '^TestSIWCJWKSCacheRotationAndFailure

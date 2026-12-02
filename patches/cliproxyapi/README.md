@@ -152,3 +152,7 @@ must succeed and the request count must be exactly two. CI stresses this test
 100 times on Linux and macOS. Production verification is unchanged; a transient
 failure in this dependency still fails closed. This does not fix or diagnose
 the owner's separate live account-binding failure.
+
+Patch 0008 adds the separate `siwc-standalone-qualify` authorization-only tool.
+It does not read Codex credentials or alter binding policy. Its private record
+is not a connector/gateway credential. See [standalone qualification](../../docs/SIWC_Standalone_Qualification.md).
