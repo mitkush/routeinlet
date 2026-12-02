@@ -1,0 +1,559 @@
+diff --git a/cmd/siwc-standalone-qualify/main.go b/cmd/siwc-standalone-qualify/main.go
+new file mode 100644
+index 0000000..be0b9db
+--- /dev/null
++++ b/cmd/siwc-standalone-qualify/main.go
+@@ -0,0 +1,49 @@
++package main
++
++import (
++	"context"
++	"flag"
++	"fmt"
++	"io"
++	"os"
++	"os/signal"
++	"syscall"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
++	log "github.com/sirupsen/logrus"
++)
++
++func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
++func run(args []string, out, errOut io.Writer) int {
++	flags := flag.NewFlagSet("siwc-standalone-qualify", flag.ContinueOnError)
++	flags.SetOutput(errOut)
++	profile := flags.String("profile", "", "Fresh standalone qualification directory")
++	init := flags.Bool("init", false, "Initialize locally without any Codex credential")
++	signin := flags.Bool("signin", false, "One SIWC authorization attempt; no inference")
++	if flags.Parse(args) != nil {
++		return 2
++	}
++	if *profile == "" || *init == *signin || flags.NArg() != 0 {
++		fmt.Fprintln(errOut, "Use -profile NEW_DIRECTORY -init, then -profile DIRECTORY -signin.")
++		return 2
++	}
++	log.SetOutput(io.Discard)
++	var err error
++	if *init {
++		err = codex.InitStandaloneSIWC(*profile)
++	} else {
++		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
++		defer cancel()
++		err = codex.RunStandaloneSIWC(ctx, *profile, out)
++	}
++	if err != nil {
++		fmt.Fprintln(errOut, "Qualification:", err)
++		return 1
++	}
++	if *init {
++		fmt.Fprintln(out, "Standalone profile initialized. Sign-in has not run.")
++	} else {
++		fmt.Fprintln(out, "Standalone SIWC sign-in qualified. No Codex association, inference, or refresh was tested. Share only report.json.")
++	}
++	return 0
++}
+diff --git a/cmd/siwc-standalone-qualify/main_test.go b/cmd/siwc-standalone-qualify/main_test.go
+new file mode 100644
+index 0000000..878234c
+--- /dev/null
++++ b/cmd/siwc-standalone-qualify/main_test.go
+@@ -0,0 +1,23 @@
++package main
++
++import (
++	"bytes"
++	"path/filepath"
++	"testing"
++)
++
++func TestStandaloneCLI(t *testing.T) {
++	for _, args := range [][]string{nil, {"-profile", "unused"}, {"-profile", "unused", "-init", "-signin"}, {"-profile", "unused", "-credential", "forbidden"}, {"-profile", "unused", "-init", "extra"}} {
++		var out, err bytes.Buffer
++		if run(args, &out, &err) != 2 || out.Len() != 0 {
++			t.Fatal("invalid arguments accepted")
++		}
++	}
++	var out, err bytes.Buffer
++	if run([]string{"-profile", filepath.Join(t.TempDir(), "profile"), "-init"}, &out, &err) != 0 {
++		t.Fatal("init failed")
++	}
++	if !bytes.Contains(out.Bytes(), []byte("Sign-in has not run")) {
++		t.Fatal("init overclaims")
++	}
++}
+diff --git a/internal/auth/codex/siwc_standalone.go b/internal/auth/codex/siwc_standalone.go
+new file mode 100644
+index 0000000..da43710
+--- /dev/null
++++ b/internal/auth/codex/siwc_standalone.go
+@@ -0,0 +1,213 @@
++package codex
++
++import (
++	"bytes"
++	"context"
++	"crypto/subtle"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++const standaloneMarker = "routeinlet-standalone-siwc-v1\n"
++const standaloneMarkerFile = ".routeinlet-standalone-siwc"
++
++// Deliberately not a connector-discovered .json file or a Codex credential.
++const standaloneCredential = "registration.credential"
++
++func standaloneReport(result, reason string) map[string]any {
++	return map[string]any{
++		"schema": 1, "qualification_kind": "standalone_siwc", "qualification_revision": "standalone-v1",
++		"connector_revision": "9a8ca1b577ef8573c5ccf108450b93ed57716cc4",
++		"result":             result, "reason": reason, "recorded_at": time.Now().UTC().Format(time.RFC3339),
++		"checks":            map[string]any{"registration_callback": "not_checked", "verified_grant": "not_checked", "credential_saved": "not_checked"},
++		"codex_association": "not_attempted", "workspace_association": "not_established",
++		"consent_ui": "not_observed", "inference": "not_run", "funding": "unverified", "refresh": "not_tested",
++	}
++}
++
++// InitStandaloneSIWC creates a fresh empty profile; no existing credentials are read.
++func InitStandaloneSIWC(profile string) error {
++	root, err := filepath.Abs(profile)
++	if err != nil || profile == "" {
++		return qualificationError("invalid_profile")
++	}
++	parent, err := filepath.EvalSymlinks(filepath.Dir(root))
++	if err != nil {
++		return qualificationError("profile_parent_missing")
++	}
++	root = filepath.Join(parent, filepath.Base(root))
++	if os.Mkdir(root, 0700) != nil {
++		return qualificationError("new_profile_directory_required")
++	}
++	if os.Mkdir(filepath.Join(root, "auth"), 0700) != nil || os.WriteFile(filepath.Join(root, standaloneMarkerFile), []byte(standaloneMarker), 0600) != nil {
++		return qualificationError("profile_write_failed")
++	}
++	if WriteJSONFileAtomic(filepath.Join(root, "report.json"), standaloneReport("not_run", "signin_required")) != nil {
++		return qualificationError("report_write_failed")
++	}
++	return nil
++}
++
++func standaloneRoot(profile string) (string, error) {
++	info, err := os.Lstat(profile)
++	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
++		return "", qualificationError("private_profile_required")
++	}
++	root, err := filepath.EvalSymlinks(profile)
++	if err != nil {
++		return "", qualificationError("private_profile_required")
++	}
++	root, err = filepath.Abs(root)
++	if err != nil {
++		return "", qualificationError("private_profile_required")
++	}
++	marker, err := privateQualificationFile(filepath.Join(root, standaloneMarkerFile))
++	if err != nil || !bytes.Equal(marker, []byte(standaloneMarker)) {
++		return "", qualificationError("standalone_profile_required")
++	}
++	info, err = os.Lstat(filepath.Join(root, "auth"))
++	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
++		return "", qualificationError("private_auth_directory_required")
++	}
++	if _, err := privateQualificationFile(filepath.Join(root, "report.json")); err != nil {
++		return "", qualificationError("private_report_required")
++	}
++	if _, err := os.Lstat(filepath.Join(root, "auth", standaloneCredential)); !os.IsNotExist(err) {
++		return "", qualificationError("new_profile_required")
++	}
++	return root, nil
++}
++
++func RunStandaloneSIWC(ctx context.Context, profile string, output io.Writer) error {
++	transport := http.DefaultTransport.(*http.Transport).Clone()
++	transport.Proxy = nil
++	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++	defer transport.CloseIdleConnections()
++	auth := &CodexAuth{httpClient: client, siwcKeySet: newSIWCKeySet(client), siwcAgentNameHint: "RouteInlet qualification"}
++	return runStandaloneSIWC(ctx, profile, auth, func(ctx context.Context, url string) (*OAuthResult, error) {
++		return qualificationCallback(ctx, url, output)
++	})
++}
++
++func runStandaloneSIWC(ctx context.Context, profile string, auth *CodexAuth, authorize qualificationAuthorize) error {
++	root, err := standaloneRoot(profile)
++	if err != nil {
++		return err
++	}
++	// Permanent one-shot marker prevents concurrent sign-ins, crash reuse, and
++	// accidental re-registration/replacement. This tool does not reauthorize.
++	attempt, err := os.OpenFile(filepath.Join(root, ".signin-attempted"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++	if err != nil {
++		return qualificationError("new_profile_required")
++	}
++	_ = attempt.Close()
++	report := standaloneReport("in_progress", "signin_in_progress")
++	checks := report["checks"].(map[string]any)
++	reportPath := filepath.Join(root, "report.json")
++	if WriteJSONFileAtomic(reportPath, report) != nil {
++		return qualificationError("report_write_failed")
++	}
++	finish := func(code string) error {
++		report["result"], report["reason"] = "failed", code
++		if code == "standalone_signin_qualified" {
++			report["result"] = "passed"
++		}
++		if WriteJSONFileAtomic(reportPath, report) != nil {
++			return qualificationError("report_write_failed")
++		}
++		if code != "standalone_signin_qualified" {
++			return qualificationError(code)
++		}
++		return nil
++	}
++	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
++	defer cancel()
++	if ctx.Err() != nil {
++		return finish("cancelled_or_timed_out")
++	}
++	device, err := EnsureSIWCHostID(filepath.Join(root, "auth"), "")
++	if err != nil {
++		return finish("host_state_failed")
++	}
++	pkce, err := GeneratePKCECodes()
++	if err != nil {
++		return finish("attempt_creation_failed")
++	}
++	state, err := GenerateRandomBase64URL()
++	if err != nil {
++		return finish("attempt_creation_failed")
++	}
++	nonce, err := GenerateRandomBase64URL()
++	if err != nil {
++		return finish("attempt_creation_failed")
++	}
++	url, err := auth.GenerateSIWCAuthURL(state, nonce, device, SIWCRedirectURI, pkce)
++	if err != nil {
++		return finish("attempt_creation_failed")
++	}
++	callback, err := authorize(ctx, url)
++	if ctx.Err() != nil {
++		return finish("cancelled_or_timed_out")
++	}
++	if err != nil || callback == nil {
++		return finish("callback_unavailable")
++	}
++	if subtle.ConstantTimeCompare([]byte(callback.State), []byte(state)) != 1 {
++		return finish("callback_state_mismatch")
++	}
++	if callback.Error != "" {
++		return finish("consent_not_completed")
++	}
++	if callback.ClientID == "" || callback.ClientID == SIWCDynamicClientID || strings.TrimSpace(callback.ClientID) != callback.ClientID || callback.Code == "" {
++		return finish("issued_registration_missing")
++	}
++	checks["registration_callback"] = "passed"
++	tokens, err := auth.ExchangeSIWCCodeForTokens(ctx, callback.Code, callback.ClientID, SIWCRedirectURI, device, pkce, nonce)
++	if ctx.Err() != nil {
++		return finish("cancelled_or_timed_out")
++	}
++	if err != nil {
++		checks["verified_grant"] = "failed"
++		return finish("token_exchange_scope_or_identity_failed")
++	}
++	checks["verified_grant"] = "passed"
++	// No Codex identity/binding, email mapping, or inferred workspace association.
++	record := map[string]any{"schema": 1, "kind": "routeinlet_standalone_siwc_qualification", "issuer": tokens.Issuer, "subject": tokens.Subject, "client_id": tokens.ClientID,
++		"ext_agent_host_id": "urn:uuid:" + device, "access_token": tokens.AccessToken, "refresh_token": tokens.RefreshToken, "id_token": tokens.IDToken,
++		"scopes": tokens.Scopes, "expires_at": tokens.ExpiresAt, "saved_at": time.Now().UTC().Format(time.RFC3339)}
++	if saveStandaloneCredential(filepath.Join(root, "auth", standaloneCredential), record) != nil {
++		checks["credential_saved"] = "failed"
++		return finish("credential_save_failed")
++	}
++	checks["credential_saved"] = "passed"
++	return finish("standalone_signin_qualified")
++}
++
++// Publish a complete private record atomically without ever replacing a target.
++func saveStandaloneCredential(path string, record map[string]any) error {
++	doc := ojson.NewDocString("{}")
++	for key, value := range record {
++		if err := doc.Set(key, value); err != nil {
++			return err
++		}
++	}
++	f, err := os.CreateTemp(filepath.Dir(path), ".registration-*")
++	if err != nil {
++		return err
++	}
++	defer func() { _ = os.Remove(f.Name()) }()
++	if _, err = f.Write(doc.Bytes()); err != nil {
++		_ = f.Close()
++		return err
++	}
++	if err = f.Close(); err != nil {
++		return err
++	}
++	return os.Link(f.Name(), path)
++}
+diff --git a/internal/auth/codex/siwc_standalone_test.go b/internal/auth/codex/siwc_standalone_test.go
+new file mode 100644
+index 0000000..57a0bfe
+--- /dev/null
++++ b/internal/auth/codex/siwc_standalone_test.go
+@@ -0,0 +1,250 @@
++package codex
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/testutil/siwctest"
++)
++
++func TestStandaloneQualificationSignedFlow(t *testing.T) {
++	key, other := siwctest.NewKey(t), siwctest.NewKey(t)
++	for _, mode := range []string{"success", "signature", "nonce", "audience", "issuer", "expired", "subject missing", "scope", "denied", "state", "registration", "cancelled", "provider error", "save collision"} {
++		t.Run(mode, func(t *testing.T) {
++			profile := filepath.Join(t.TempDir(), "standalone")
++			if err := InitStandaloneSIWC(profile); err != nil {
++				t.Fatal(err)
++			}
++			calls := 0
++			nonce := ""
++			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
++				body := ""
++				switch req.URL.String() {
++				case siwcJWKSURL:
++					body = siwctest.JWKS(t, key, "test")
++				case SIWCTokenURL:
++					calls++
++					if err := req.ParseForm(); err != nil {
++						t.Fatal(err)
++					}
++					if req.Form.Get("grant_type") != "authorization_code" || req.Form.Get("client_id") != "synthetic-client" || req.Form.Get("code_verifier") == "" {
++						t.Fatal("unexpected exchange")
++					}
++					if mode == "provider error" {
++						return nil, errors.New("private-provider-secret")
++					}
++					signer := key
++					if mode == "signature" {
++						signer = other
++					}
++					tok := siwctest.Token(t, signer, "test", "synthetic-client", nonce, func(d *ojson.Doc) {
++						switch mode {
++						case "nonce":
++							_ = d.Set("nonce", "wrong")
++						case "audience":
++							_ = d.Set("aud", "wrong")
++						case "issuer":
++							_ = d.Set("iss", "https://invalid.example")
++						case "expired":
++							_ = d.Set("exp", time.Now().Add(-time.Hour).Unix())
++						case "subject missing":
++							_ = d.Delete("sub")
++						}
++						// A valid SIWC registration need not carry a Codex workspace claim.
++					})
++					body = siwctest.Response(t, tok)
++					if mode == "scope" {
++						d := ojson.NewDocString(body)
++						_ = d.Set("scope", "openid")
++						body = d.String()
++					}
++				default:
++					t.Fatal("unexpected network/inference destination")
++				}
++				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
++			})}
++			auth := &CodexAuth{httpClient: client, siwcKeySet: newSIWCKeySet(client), siwcAgentNameHint: "RouteInlet qualification"}
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			credential := filepath.Join(profile, "auth", standaloneCredential)
++			err := runStandaloneSIWC(ctx, profile, auth, func(ctx context.Context, raw string) (*OAuthResult, error) {
++				u, e := url.Parse(raw)
++				if e != nil {
++					t.Fatal(e)
++				}
++				q := u.Query()
++				nonce = q.Get("nonce")
++				if q.Get("client_id") != SIWCDynamicClientID || q.Get("code_challenge") == "" || nonce == "" || q.Get("state") == "" {
++					t.Fatal("missing transaction security")
++				}
++				if mode == "save collision" {
++					if e := os.WriteFile(credential, []byte("existing-private-record"), 0600); e != nil {
++						t.Fatal(e)
++					}
++				}
++				r := &OAuthResult{State: q.Get("state"), Code: "synthetic-code", ClientID: "synthetic-client"}
++				switch mode {
++				case "state":
++					r.State = "wrong"
++				case "denied":
++					r.Error = "private-provider-secret"
++				case "registration":
++					r.ClientID = SIWCDynamicClientID
++				case "cancelled":
++					cancel()
++				}
++				return r, nil
++			})
++			if (err == nil) != (mode == "success") {
++				t.Fatalf("unexpected outcome for %s", mode)
++			}
++			report, e := os.ReadFile(filepath.Join(profile, "report.json"))
++			if e != nil {
++				t.Fatal(e)
++			}
++			for _, secret := range []string{"synthetic-subject", "synthetic-client", "synthetic-code", "private-provider-secret", nonce, profile} {
++				if secret != "" && bytes.Contains(report, []byte(secret)) {
++					t.Fatal("report leak")
++				}
++				if err != nil && strings.Contains(err.Error(), secret) {
++					t.Fatal("error leak")
++				}
++			}
++			for k, v := range map[string]string{"qualification_kind": "standalone_siwc", "codex_association": "not_attempted", "workspace_association": "not_established", "inference": "not_run", "refresh": "not_tested", "funding": "unverified"} {
++				if ojson.GetBytes(report, k).String() != v {
++					t.Fatal("report overclaim")
++				}
++			}
++			raw, readErr := os.ReadFile(credential)
++			if mode == "success" {
++				if readErr != nil {
++					t.Fatal(readErr)
++				}
++				for k, v := range map[string]string{"kind": "routeinlet_standalone_siwc_qualification", "issuer": siwcIssuer, "subject": "synthetic-subject", "client_id": "synthetic-client"} {
++					if ojson.GetBytes(raw, k).String() != v {
++						t.Fatal("registration identity not preserved")
++					}
++				}
++				for _, k := range []string{"type", "email", "bound_account_id", "account_id", "use_siwc"} {
++					if ojson.GetBytes(raw, k).Exists() {
++						t.Fatal("credential masquerades as Codex")
++					}
++				}
++				for _, k := range []string{"id_token", "access_token", "refresh_token", "ext_agent_host_id", "expires_at"} {
++					if ojson.GetBytes(raw, k).String() == "" {
++						t.Fatalf("missing stored %s", k)
++					}
++				}
++				if ojson.GetBytes(report, "checks.verified_grant").String() != "passed" {
++					t.Fatal("missing verified grant")
++				}
++			} else if mode == "save collision" {
++				if string(raw) != "existing-private-record" {
++					t.Fatal("existing credential overwritten")
++				}
++			} else if !os.IsNotExist(readErr) {
++				t.Fatal("failed flow saved credential")
++			}
++			if mode == "state" || mode == "denied" || mode == "registration" || mode == "cancelled" {
++				if calls != 0 {
++					t.Fatal("exchanged rejected callback")
++				}
++			}
++			before := append([]byte(nil), report...)
++			if runStandaloneSIWC(context.Background(), profile, auth, func(context.Context, string) (*OAuthResult, error) {
++				t.Fatal("second attempt reached network")
++				return nil, nil
++			}) == nil {
++				t.Fatal("reused profile")
++			}
++			after, _ := os.ReadFile(filepath.Join(profile, "report.json"))
++			if !bytes.Equal(before, after) {
++				t.Fatal("second attempt replaced report")
++			}
++		})
++	}
++}
++
++func TestStandaloneQualificationProfileSafety(t *testing.T) {
++	for _, mode := range []string{"valid", "marker", "auth symlink", "report symlink", "root symlink", "public root", "public report"} {
++		t.Run(mode, func(t *testing.T) {
++			base := t.TempDir()
++			p := filepath.Join(base, "profile")
++			if err := InitStandaloneSIWC(p); err != nil {
++				t.Fatal(err)
++			}
++			if InitStandaloneSIWC(p) == nil {
++				t.Fatal("overwrote profile")
++			}
++			for _, path := range []string{p, filepath.Join(p, "auth"), filepath.Join(p, "report.json")} {
++				i, e := os.Stat(path)
++				if e != nil || i.Mode().Perm()&0077 != 0 {
++					t.Fatal("non-private profile")
++				}
++			}
++			switch mode {
++			case "marker":
++				_ = os.WriteFile(filepath.Join(p, standaloneMarkerFile), []byte(qualificationMarker), 0600)
++			case "auth symlink":
++				_ = os.Remove(filepath.Join(p, "auth"))
++				_ = os.Symlink(base, filepath.Join(p, "auth"))
++			case "report symlink":
++				_ = os.Remove(filepath.Join(p, "report.json"))
++				_ = os.Symlink(filepath.Join(p, standaloneMarkerFile), filepath.Join(p, "report.json"))
++			case "root symlink":
++				link := filepath.Join(base, "link")
++				_ = os.Symlink(p, link)
++				p = link
++			case "public root":
++				_ = os.Chmod(p, 0755)
++			case "public report":
++				_ = os.Chmod(filepath.Join(p, "report.json"), 0644)
++			}
++			_, err := standaloneRoot(p)
++			if (err == nil) != (mode == "valid") {
++				t.Fatal("invalid profile validation")
++			}
++		})
++	}
++}
++
++func TestStandaloneQualificationConcurrentAttempt(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "profile")
++	if err := InitStandaloneSIWC(p); err != nil {
++		t.Fatal(err)
++	}
++	entered, release := make(chan struct{}), make(chan struct{})
++	defer close(release)
++	done := make(chan error, 1)
++	go func() {
++		done <- runStandaloneSIWC(context.Background(), p, &CodexAuth{}, func(context.Context, string) (*OAuthResult, error) {
++			close(entered)
++			<-release
++			return nil, errors.New("cancel")
++		})
++	}()
++	<-entered
++	before, _ := os.ReadFile(filepath.Join(p, "report.json"))
++	if runStandaloneSIWC(context.Background(), p, &CodexAuth{}, nil) == nil {
++		t.Fatal("parallel attempt accepted")
++	}
++	after, _ := os.ReadFile(filepath.Join(p, "report.json"))
++	if !bytes.Equal(before, after) {
++		t.Fatal("parallel attempt overwrote report")
++	}
++	// Release without sleeps; wait for completion before TempDir cleanup.
++	release <- struct{}{}
++	if <-done == nil {
++		t.Fatal("callback error accepted")
++	}
++}
