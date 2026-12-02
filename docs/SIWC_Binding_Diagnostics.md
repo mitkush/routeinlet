@@ -5,13 +5,6 @@ The two owner-reported runs on 1 December 2026 failed with the schema-1 aggregat
 selection, or filesystem check failed. We have not established the live cause.
 No credentials or raw claims are needed for this investigation.
 
-The supplied report also omits `checks.verified_grant`. PR #7 initializes that
-field and sets it before attempting binding; its writer does not omit it.
-The aggregate failure path implies a successful verified exchange in that code,
-but the supplied artifact cannot independently establish which binary produced
-it. Do not guess at a stale binary or editing as the cause. Rebuild using the
-commands below and check the diagnostic version in the new report.
-
 Patch 0006 keeps the same binding requirements and reports the first failing
 check using a fixed code. It separates lock/read/save failures from identity
 failures. It never prints the compared values, hashes, token lengths, claim
@@ -47,6 +40,7 @@ The branch below is the review branch; after merge, `origin main` can be used.
   cd "$HOME/routeinlet"
   git fetch origin fix/siwc-binding-diagnostics
   RETEST_ROOT="$(mktemp -d "$HOME/routeinlet-siwc-retest.XXXXXX")"
+  printf 'Re-test folder (keep this path for cleanup): %s\n' "$RETEST_ROOT"
   git worktree add --detach "$RETEST_ROOT/source" FETCH_HEAD
   cd "$RETEST_ROOT/source"
   go build -buildvcs=false -o routeinlet ./cmd/routeinlet
@@ -88,6 +82,34 @@ Share **only `report.json`**, not terminal logs, browser/callback URLs, or auth
 files. Expect `schema: 2`, `qualification_revision: binding-diagnostics-v1`, and
 all four check fields. No new inference or refresh is performed. Funding remains
 unverified; the report is a local observation, not signed attestation.
+
+
+## Clean up after the run
+
+After both login commands have exited and you have saved the redacted report,
+paste the re-test folder path printed at the start of the run. This removes only
+the duplicate fresh-login profile and temporary source worktree, including its
+build output. The connector checkout and private qualification profile remain.
+Do not use this on a worktree containing edits you want to keep.
+
+```sh
+(
+  set -eu
+  printf 'Re-test folder to clean: '
+  IFS= read -r RETEST_ROOT
+  case "$RETEST_ROOT" in
+    "$HOME"/routeinlet-siwc-retest.??????) ;;
+    *) echo 'Unexpected re-test path; nothing removed.' >&2; exit 1 ;;
+  esac
+  test -d "$RETEST_ROOT" && test ! -L "$RETEST_ROOT"
+  cd "$HOME/routeinlet"
+  git worktree remove --force "$RETEST_ROOT/source"
+  rm -rf -- "$RETEST_ROOT/fresh-login"
+)
+```
+
+Keep the retained qualification profile private; share only its report.json.
+Removing these local files does not revoke the remote authorization.
 
 ## Fixed failure reasons
 
