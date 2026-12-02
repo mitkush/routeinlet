@@ -27,7 +27,7 @@ sh scripts/prepare-siwc-connector.sh "$HOME/routeinlet-siwc-qualification-build"
 )
 ```
 
-The script applies patches 0001–0006 to the pinned connector commit. Keep that
+The script applies patches 0001–0007 to the pinned connector commit. Keep that
 prepared checkout with the binaries. Do not replace the working pilot binary.
 
 ## Obtain a fresh login and initialize the test profile

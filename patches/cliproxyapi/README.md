@@ -143,3 +143,12 @@ Patch 0006 adds redacted binding failure diagnostics and report schema 2. It
 keeps identity validation and stale-selection rejection in the credential lock,
 with no email fallback, refresh, or inference. See
 [SIWC binding diagnostics](../../docs/SIWC_Binding_Diagnostics.md).
+
+Patch 0007 is test-only. go-oidc v3.16.0 wakes completed JWKS fetch waiters
+before publishing the cache and clearing inflight. The rotation test allows
+that narrow transition only while the request count remains one, with a bounded
+context and scheduler yields (no sleeps). After a second fetch, verification
+must succeed and the request count must be exactly two. CI stresses this test
+100 times on Linux and macOS. Production verification is unchanged; a transient
+failure in this dependency still fails closed. This does not fix or diagnose
+the owner's separate live account-binding failure.
