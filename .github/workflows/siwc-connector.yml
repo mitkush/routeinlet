@@ -80,7 +80,7 @@ jobs:
           # Race-check all SIWC cases; the full suite still runs below without -race.
           go test -race ./internal/api/handlers/management -run SIWC -count=1 -timeout=15m
           go test -race ./sdk/cliproxy/auth -run '^TestBindCodexSIWC' -count=1 -timeout=15m
-      - name: Test isolated qualification offline
+      - name: Test isolated qualification and binding diagnostics offline
         working-directory: ${{ runner.temp }}/siwc-connector
         run: go test -race ./internal/auth/codex ./cmd/siwc-qualify -run 'Qualification|UsageCannot|InitializationDoesNot' -count=10 -timeout=5m
       - name: Stress WebSocket test synchronization

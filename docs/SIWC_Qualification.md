@@ -27,7 +27,7 @@ sh scripts/prepare-siwc-connector.sh "$HOME/routeinlet-siwc-qualification-build"
 )
 ```
 
-The script applies patches 0001–0005 to the pinned connector commit. Keep that
+The script applies patches 0001–0006 to the pinned connector commit. Keep that
 prepared checkout with the binaries. Do not replace the working pilot binary.
 
 ## Obtain a fresh login and initialize the test profile
@@ -174,3 +174,11 @@ these checks on Linux and macOS. No real sign-in is performed by CI.
 A live `passed` result qualifies sign-in and the observed account association
 only. Next comes refresh identity/rotation safety, then a separately authorized
 streaming and funding qualification run.
+
+## Diagnose a failed account binding
+
+Schema 2 adds `qualification_revision: binding-diagnostics-v1` and separate
+fixed reason codes for binding, lock, read, and save failures. See
+[the isolated re-test commands and reason table](SIWC_Binding_Diagnostics.md).
+The four checks, including `verified_grant`, are always present. Do not infer
+a specific identity mismatch from a schema-1 aggregate failure.

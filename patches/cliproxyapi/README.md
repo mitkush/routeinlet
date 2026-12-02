@@ -138,3 +138,8 @@ Reviewed on 25 November 2026:
 - [OIDC verifier implementation](https://github.com/coreos/go-oidc/blob/v3.16.0/oidc/verify.go)
 
 CLIProxyAPI's MIT license is reproduced in [LICENSE.CLIProxyAPI](LICENSE.CLIProxyAPI).
+
+Patch 0006 adds redacted binding failure diagnostics and report schema 2. It
+keeps identity validation and stale-selection rejection in the credential lock,
+with no email fallback, refresh, or inference. See
+[SIWC binding diagnostics](../../docs/SIWC_Binding_Diagnostics.md).
