@@ -1,6 +1,6 @@
 # SIWC inference qualification: funding decision
 
-Status: blocked before live inference. Decision recorded 3 December 2026.
+Status: provider credit-use control documented; owner-verified personal-account pilot proposed. Updated 3 December 2026.
 
 ## Evidence already obtained
 
@@ -24,7 +24,9 @@ To enable an included-only probe, a reviewed provider contract must establish ei
 1. The specific SIWC route and grant cannot consume paid credits; or
 2. A provider-enforced setting or request control prevents paid-credit consumption, with documented semantics and a way to establish that it applies to this exact registration and request.
 
-Neither condition has been established. This is a research blocker, not a request to manufacture evidence or repeatedly sign in. The current decision is funding_unverified; inference must remain not_run. No runtime probe or funding override is introduced by this PR.
+Condition 2 now has documented provider semantics: the [personal-plan usage guide](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites), checked 3 December 2026, describes a saved app credit-use opt-in applying across participating apps. Without that opt-in, apps stop at plan limits. This is separate from automatic reload. The owner's screenshot showed the switch OFF, but historical screenshots do not establish current state.
+
+The [isolated probe](SIWC_Inference_Probe.md) requires a fresh interactive owner check of the saved OFF setting on the same personal account used for the new SIWC login. Business workspaces and uncertain account selection are excluded. This is manual evidence of a documented provider control, not machine verification or a paid-risk override. The report distinguishes documented_credit_block_owner_confirmed from billing_attribution:unverified. If independent machine verification is required, live inference remains blocked; no setting-inspection API has been established.
 
 Permission scope, a successful OAuth exchange, model availability, zero credit balance, disabled auto-reload, a short prompt and before/after screenshots do not by themselves satisfy these conditions. A generic no-billing-fallback statement is also insufficient when the selected path can use credits.
 
@@ -32,7 +34,7 @@ An owner-authorized potentially-paid experiment would require a separately revie
 
 ## Requirements for the later implementation
 
-Once the funding blocker is resolved:
+The probe and any later runtime integration must observe these requirements:
 
 - Read only the isolated standalone credential; never read or modify the working Codex pilot. Do not refresh, rotate, reauthorize, or import this artifact into the connector.
 - Validate private profile, credential kind and granted scopes. Reject missing/malformed expiry separately from access_token_expired; require enough remaining validity for the full request deadline plus clock margin. Do not infer current authorization from expiry alone.
@@ -48,4 +50,4 @@ Once the funding blocker is resolved:
 
 ## Exit criteria for this PR
 
-Preserve the successful redacted evidence, document the verified contract and exact unresolved funding condition, and leave inference disabled. Merging this document does not authorize a live inference attempt. A later implementation PR must cite the evidence satisfying one of the funding conditions before enabling dispatch.
+PR #10 preserved the successful redacted evidence and kept inference disabled. The follow-up adds the provider documentation and an explicitly owner-run isolated probe. It does not add unattended dispatch or claim request-level billing verification. Merging does not execute the probe. The owner must complete the fresh same-account saved-setting check before each attempt.
