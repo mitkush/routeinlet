@@ -1,0 +1,15 @@
+{
+  "billing_attribution": "unverified",
+  "body_shape": "sse_fields",
+  "content_type": "missing",
+  "funding": "documented_credit_block_owner_confirmed",
+  "http_status": 200,
+  "inference": "completed",
+  "model": "gpt-6.1-sol",
+  "qualification_kind": "standalone_siwc_inference",
+  "reason": "inference_completed",
+  "recorded_at": "2026-12-03T07:30:13.588927+00:00",
+  "refresh": "not_run",
+  "result": "passed",
+  "schema": 1
+}

@@ -101,11 +101,34 @@ class Transport:
             self.connection.close()
 
 
-def stream(response):
-    total, event, text_seen = 0, [], False
+def media_type(value):
+    """Public, parameter-free media type; never echo arbitrary header text."""
+    value = (value or '').split(';')[0].strip().lower()
+    if not value:
+        return 'missing'
+    return value if re.fullmatch(r'[a-z0-9.+-]{1,40}/[a-z0-9.+-]{1,60}', value) else 'unrecognized'
+
+
+def body_shape(line):
+    """Fixed label for the first non-blank body line; the line itself is never stored."""
+    if not line:
+        return 'empty'
+    if re.match(rb'(data|event|id|retry)?:', line):
+        return 'sse_fields'
+    return 'json_object' if line.startswith(b'{') else 'other'
+
+
+def stream(response, report=None, declared_sse=True):
+    report = {} if report is None else report
+    total, event, text_seen, shape = 0, [], False, None
     while True:
         line = response.readline(EVENT_LIMIT + 1)
         total += len(line)
+        if shape is None and (not line or line.strip()):
+            # Classify before size limits so a large non-stream body is still labelled.
+            shape = report['body_shape'] = body_shape(line.lstrip())
+            if not declared_sse and shape != 'sse_fields':
+                raise Stop('stream_content_type_invalid')
         if total > LIMIT or len(line) > EVENT_LIMIT:
             raise Stop('response_limit_reached')
         if not line:
@@ -186,9 +209,10 @@ def run(root, model, confirm, factory=Transport):
             diagnostic['provider_request_id'] = request_id
         if response.status != 200:
             raise Stop('inference_http_error')
-        if response.getheader('Content-Type', '').split(';')[0].strip().lower() != 'text/event-stream':
-            raise Stop('stream_content_type_invalid')
-        stream(response)
+        report['content_type'] = media_type(response.getheader('Content-Type', ''))
+        # An SSE-shaped body is parsed even under an unexpected label; completion
+        # still requires text plus response.completed within the same limits.
+        stream(response, report, report['content_type'] == 'text/event-stream')
         report.update(result='passed', reason='inference_completed', inference='completed')
     except Stop as exc:
         report['reason'] = str(exc)
