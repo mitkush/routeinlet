@@ -356,3 +356,55 @@ func TestSIWCConcurrencySetting(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+// Observed live on 3 December 2026: OpenAI answers an over-limit request with
+// HTTP 200, a few nontext events, then an in-stream limit error.
+func TestSIWCEarlyStreamErrorKeepsHTTPStatus(t *testing.T) {
+	limit := `data: {"type":"response.created","response":{"status":"in_progress"}}` + "\n\n" +
+		": keepalive\n\n" +
+		`data: {"type":"response.in_progress","response":{"status":"in_progress"}}` + "\n\n" +
+		`data: {"type":"error","code":"subscription_sharing_usage_limit_exceeded","message":"secret detail"}` + "\n\n"
+	for _, tc := range []struct {
+		name, stream, code string
+		status             int
+	}{
+		{"plan limit", limit, "plan_usage_limit_reached", 429},
+		{"not eligible", `data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_user_not_eligible"}}}` + "\n\n", "plan_usage_not_eligible", 403},
+		{"other failure", `data: {"type":"response.failed","response":{"status":"failed"}}` + "\n\n", "response_failed", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := siwcFixture()
+			s.catalogModel = "test-model"
+			s.client = &http.Client{Transport: siwcRoundTrip(func(*http.Request) (*http.Response, error) { return siwcReply(200, tc.stream), nil })}
+			w := httptest.NewRecorder()
+			gateway{key: "local-key", model: "test-model", siwc: s}.ServeHTTP(w, siwcRequest(siwcBody))
+			body := w.Body.String()
+			if w.Code != tc.status || !strings.Contains(body, `"code":"`+tc.code+`"`) || strings.Contains(body, "upstream activity") ||
+				strings.Contains(body, "secret") || strings.Contains(body, "[DONE]") || w.Header().Get("Content-Type") == "text/event-stream" {
+				t.Fatal(w.Code, w.Header().Get("Content-Type"), body)
+			}
+		})
+	}
+}
+
+func TestSIWCActivityForwardedAfterHold(t *testing.T) {
+	s := siwcFixture()
+	s.catalogModel = "test-model"
+	s.activityHold = 50 * time.Millisecond
+	pr, pw := io.Pipe()
+	go func() {
+		io.WriteString(pw, ": early\n\n") // within the hold: not forwarded
+		time.Sleep(80 * time.Millisecond)
+		io.WriteString(pw, ": thinking\n\n") // after the hold: forwarded
+		io.WriteString(pw, siwcText+siwcDone)
+		pw.Close()
+	}()
+	s.client = &http.Client{Transport: siwcRoundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: pr}, nil
+	})}
+	w := httptest.NewRecorder()
+	gateway{key: "local-key", model: "test-model", siwc: s}.ServeHTTP(w, siwcRequest(siwcBody))
+	if w.Code != 200 || strings.Count(w.Body.String(), ": upstream activity") != 1 || !strings.HasSuffix(w.Body.String(), "data: [DONE]\n\n") {
+		t.Fatal(w.Body.String())
+	}
+}

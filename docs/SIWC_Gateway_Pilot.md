@@ -32,8 +32,13 @@ text plus a complete `response.completed` frame with status `completed`.
 `response.incomplete`, `response.failed`, malformed streams and premature EOF
 never get a normal stop. After text, fixed error codes are sent as SSE errors;
 clients must reject an error or EOF without `[DONE]`. Before the stream starts they are JSON
-errors. Validated nontext events and upstream comments produce content-free
-SSE activity comments so the client knows the connection is alive. No upstream
+errors with a real HTTP status. Validated nontext events and upstream comments
+produce content-free SSE activity comments so the client knows the connection
+is alive, but only after 5 seconds without text: OpenAI reports an exhausted plan
+as HTTP 200 followed by an in-stream error, and holding activity briefly lets that
+error still reach the client as a plain HTTP 429 `plan_usage_limit_reached`
+(403, 503 or 400 for the other mapped codes, 504 for `idle_timeout`, 502
+otherwise). Silence is still measured on every upstream read. No upstream
 metadata or reasoning text is exposed. Missing Content-Type is tolerated only by parsing actual SSE frames.
 Response bodies, credentials and provider error messages are never logged.
 Cancellation closes upstream work; it is not proof that server generation or
@@ -262,3 +267,7 @@ On 3 December 2026 the owner started the PR #15 gateway on the profile from the 
 ## Recorded login outcome
 
 On 3 December 2026 the owner built the PR #16 branch, ran `routeinlet login` into a new profile on a personal account (credit use confirmed OFF), then `start-siwc` on that profile. No connector was built. The saved record has kind `routeinlet_siwc_login`, an issued client ID, a `urn:uuid` host ID, the plan scope and no email, with `0700`/`0700`/`0600` modes. The existing probe then passed history and incremental streaming. The [redacted record](pilot-results/2026-12-03-siwc-login.json) contains only statuses and timestamps.
+
+## Recorded plan-limit outcome
+
+On 3 December 2026 the owner signed in with `routeinlet login` on a personal account whose five-hour plan limit was exhausted (credit use confirmed OFF) and sent one request. OpenAI accepted it with HTTP 200, sent three nontext events, then an in-stream limit error. The gateway translated it to `plan_usage_limit_reached` with no `[DONE]`, and no answer or credit use followed. Because the activity comments had already committed a 200, the client saw `HTTP 200` plus an SSE error. The 5-second activity hold described above was added afterwards so the same case returns a plain HTTP 429. The [redacted record](pilot-results/2026-12-03-siwc-plan-limit.json) contains only statuses.

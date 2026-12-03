@@ -26,6 +26,11 @@ const siwcCatalogTimeout = 30 * time.Second
 const siwcDefaultIdleTimeout = 2 * time.Minute
 const siwcWriteTimeout = 30 * time.Second
 const siwcDefaultConcurrency = 4
+
+// Upstream activity is not forwarded during the first seconds of a request,
+// so an error that arrives before any text (such as a plan limit) can still
+// use a real HTTP status instead of an in-stream error after a 200.
+const siwcDefaultActivityHold = 5 * time.Second
 const siwcLimit = 256 * 1024
 const siwcEventLimit = 32 * 1024
 
@@ -116,6 +121,7 @@ type siwcSession struct {
 	profile      string // "" disables refresh (offline tests)
 	client       *http.Client
 	idleTimeout  time.Duration
+	activityHold time.Duration // 0 means siwcDefaultActivityHold
 	slots        chan struct{}
 }
 
@@ -323,13 +329,26 @@ func (g gateway) serveSIWC(w http.ResponseWriter, r *http.Request, body []byte) 
 		b, _ := json.Marshal(chunk)
 		return write(append(append([]byte("data: "), b...), '\n', '\n'))
 	}
-	code = translateSIWCProgress(&siwcIdleReader{reader: res.Body, watch: watch}, func(text string) error { return send(map[string]string{"content": text}, nil) }, func() error { return write([]byte(": upstream activity\n\n")) })
+	hold := s.activityHold
+	if hold == 0 {
+		hold = siwcDefaultActivityHold
+	}
+	dispatched := time.Now()
+	activity := func() error {
+		// Silence is still measured on every read; this only delays telling
+		// the client, keeping the HTTP status open for early errors.
+		if !started && time.Since(dispatched) < hold {
+			return nil
+		}
+		return write([]byte(": upstream activity\n\n"))
+	}
+	code = translateSIWCProgress(&siwcIdleReader{reader: res.Body, watch: watch}, func(text string) error { return send(map[string]string{"content": text}, nil) }, activity)
 	// Once parsing ends, no watchdog is needed during final downstream writes.
 	code = watch.reason(code)
 	watch.stop()
 	if code != "" {
 		if !started {
-			problem(w, 502, code, "")
+			problem(w, siwcCodeStatus(code), code, "")
 			return
 		}
 		// Explicit fixed error and no [DONE] / normal finish after partial output.

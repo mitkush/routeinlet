@@ -330,6 +330,23 @@ func siwcRetryAfter(w http.ResponseWriter, res *http.Response) {
 	}
 }
 
+// siwcCodeStatus gives the HTTP status for an error found in the upstream
+// stream before anything was sent to the client.
+func siwcCodeStatus(code string) int {
+	for _, mapped := range siwcPlanCodes {
+		if mapped.code == code {
+			return mapped.status
+		}
+	}
+	switch code {
+	case "idle_timeout":
+		return 504
+	case "request_cancelled":
+		return 499
+	}
+	return 502
+}
+
 func siwcStatus(code string) int {
 	switch code {
 	case "access_token_expired", "access_token_expiring", "siwc_signin_required", "siwc_client_invalid", "scope_missing":
