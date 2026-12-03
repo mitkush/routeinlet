@@ -224,3 +224,7 @@ or share them. Never remove the working `routeinlet-chatgpt-pilot` directory.
 ## Recorded outcome
 
 The owner ran gateway commit `e4b363e` locally on 3 December 2026 with a fresh standalone sign-in on a personal account, credit use confirmed OFF, and the default 120-second silence timeout. The existing probe passed through `start-siwc`: exact-format first turn, second-turn recall from history, and incremental long output. The [redacted report](pilot-results/2026-12-03-siwc-gateway.json) records `result: passed` and `stage: completed`, with `billing_attribution: unverified` and `refresh: not_run`. This is one owner-run session, not long-lived operation, refresh behavior or request-level billing attribution.
+
+## Recorded refresh outcome
+
+On 3 December 2026 the owner started the PR #15 gateway on the profile from the earlier gateway test. Its one-hour access token had expired; the refresh token was still valid. The gateway refreshed at startup (11:54:37 UTC) with no new sign-in, saved a new access token valid for about an hour together with the replacement refresh token and `earliest_refresh_at`, kept the file `0600` and left no in-flight marker. The existing probe then passed through the refreshed login. The [redacted record](pilot-results/2026-12-03-siwc-gateway-refresh.json) holds only statuses and timestamps. The probe report's former `refresh: not_run` label was a fixed wrapper value; it now reads `not_observed_by_probe`.

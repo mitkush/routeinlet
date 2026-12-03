@@ -23,7 +23,7 @@ def main():
     report = {
         'schema': 2, 'qualification_kind': 'siwc_gateway_text',
         'stage': 'setup', 'result': 'failed', 'reason': 'gateway_probe_failed',
-        'billing_attribution': 'unverified', 'refresh': 'not_run',
+        'billing_attribution': 'unverified', 'refresh': 'not_observed_by_probe',
         'recorded_at': dt.datetime.now(dt.timezone.utc).isoformat(),
     }
     os.environ['ROUTEINLET_URL'] = 'http://127.0.0.1:8788'
