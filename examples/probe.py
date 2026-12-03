@@ -45,7 +45,7 @@ def turn(messages, measure_stream=False):
     model = os.environ["ROUTEINLET_MODEL"]
     payload = {"model": model, "messages": messages, "stream": True}
     request = urllib.request.Request(
-        "http://127.0.0.1:8787/v1/chat/completions",
+        os.environ.get("ROUTEINLET_URL", "http://127.0.0.1:8787") + "/v1/chat/completions",
         data=json.dumps(payload).encode(),
         headers={"Authorization": "Bearer " + os.environ["ROUTEINLET_KEY"],
                  "Content-Type": "application/json"},

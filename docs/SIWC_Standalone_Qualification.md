@@ -23,8 +23,9 @@ inference, refresh worker, or reauthorization is started.
 The private `auth/registration.credential` record retains the verified identity,
 issued client ID, host ID, tokens, scopes, and expiry. It has an explicit
 qualification kind, no Codex type/account binding, and no `.json` extension for
-connector credential discovery. Do not rename/import it into a connector or
-point a gateway at this profile. This is not a runtime integration.
+connector credential discovery. Do not rename/import it into a connector. The opt-in
+[SIWC gateway text pilot](SIWC_Gateway_Pilot.md) is the only gateway integration
+for this record; it requires its own bounded owner confirmation.
 
 Directories are private (0700), files private (0600). A complete credential is
 published atomically without replacing an existing target. The implementation

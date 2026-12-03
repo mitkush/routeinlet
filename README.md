@@ -44,3 +44,10 @@ go test -race ./...
 go vet ./...
 python3 -m unittest discover -s examples -p 'test_*.py' -v
 ```
+
+## Opt-in SIWC gateway pilot
+
+The [SIWC gateway text pilot](docs/SIWC_Gateway_Pilot.md) adds a separate
+`start-siwc PROFILE` command on port 8788. It translates streaming text/history
+to Responses with a private standalone login and a bounded owner-confirmed
+session. Refresh and request-level billing attribution remain unverified.
