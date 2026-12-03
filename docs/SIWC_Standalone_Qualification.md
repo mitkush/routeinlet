@@ -51,7 +51,7 @@ with `main`.
 (
   set -eu
   cd "$HOME/routeinlet"
-  git fetch origin feat/standalone-siwc
+  git fetch origin main
   RUN_ROOT="$(mktemp -d "$HOME/routeinlet-siwc-standalone.XXXXXX")"
   printf 'Keep this test folder path: %s\n' "$RUN_ROOT"
   git worktree add --detach "$RUN_ROOT/source" FETCH_HEAD
@@ -116,3 +116,7 @@ private profile and report. Paste only the test folder path printed above.
 This removes source/build output in that worktree, so do not use it if you have
 made edits there that you want to keep. The profile and connector remain private
 under the test folder. There is no duplicated Codex credential to remove.
+
+## Recorded outcome and next milestone
+
+The [2 December standalone report](pilot-results/2026-12-02-standalone-siwc.json) passed. The [inference funding decision](SIWC_Inference_Decision.md) records why live inference remains blocked and the evidence required before building an enabled probe.

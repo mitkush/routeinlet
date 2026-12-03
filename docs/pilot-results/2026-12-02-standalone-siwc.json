@@ -1,0 +1,20 @@
+{
+  "checks": {
+    "credential_saved": "passed",
+    "registration_callback": "passed",
+    "verified_grant": "passed"
+  },
+  "codex_association": "not_attempted",
+  "connector_revision": "9a8ca1b577ef8573c5ccf108450b93ed57716cc4",
+  "consent_ui": "not_observed",
+  "funding": "unverified",
+  "inference": "not_run",
+  "qualification_kind": "standalone_siwc",
+  "qualification_revision": "standalone-v1",
+  "reason": "standalone_signin_qualified",
+  "recorded_at": "2026-12-02T11:51:51Z",
+  "refresh": "not_tested",
+  "result": "passed",
+  "schema": 1,
+  "workspace_association": "not_established"
+}
