@@ -23,6 +23,7 @@ import (
 const chatPath = "/v1/chat/completions"
 
 type gateway struct {
+	siwc        *siwcSession
 	endpoint    string
 	model       string
 	key         string
@@ -175,6 +176,10 @@ func (g gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Gateway-Request-Id", hex.EncodeToString(id[:]))
 	w.Header().Set("Gateway-Billing-Source", "unknown")
+	if g.siwc != nil {
+		g.serveSIWC(w, r, body)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
 	up, err := http.NewRequestWithContext(ctx, "POST", g.endpoint+chatPath, bytes.NewReader(body))
@@ -254,6 +259,12 @@ func localEndpoint(raw string) (string, error) {
 	return strings.TrimSuffix(u.String(), "/"), nil
 }
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "start-siwc" {
+		if err := startSIWC(os.Args[2]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "init-chatgpt-pilot" {
 		if err := initChatGPTPilot(os.Args[2], os.Getenv("ROUTEINLET_CONNECTOR_KEY")); err != nil {
 			log.Fatal(err)
@@ -269,7 +280,7 @@ func main() {
 		return
 	}
 	if len(os.Args) != 2 || os.Args[1] != "start" {
-		fmt.Fprintln(os.Stderr, "usage: routeinlet start | routeinlet init-chatgpt-pilot NEW_DIRECTORY | routeinlet check-chatgpt-pilot")
+		fmt.Fprintln(os.Stderr, "usage: routeinlet start-siwc PROFILE | routeinlet start | routeinlet init-chatgpt-pilot NEW_DIRECTORY | routeinlet check-chatgpt-pilot")
 		os.Exit(2)
 	}
 	origin := os.Getenv("ROUTEINLET_CONNECTOR")

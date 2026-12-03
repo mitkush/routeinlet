@@ -9,6 +9,36 @@ import urllib.request
 from http.client import HTTPException
 
 
+# Only locally defined codes may leave a response through the report wrapper.
+GATEWAY_CODES = frozenset("""
+invalid_json duplicate_field unsupported_field model_unavailable stream_required
+invalid_history unsupported_role text_required method_not_allowed invalid_gateway_key
+json_required body_too_large invalid_body request_id_unavailable
+funding_confirmation_expired access_token_expired access_token_expiring
+siwc_request_in_progress siwc_session_exhausted catalog_transport_error
+catalog_timeout catalog_rejected catalog_too_large catalog_format_invalid
+request_cancelled idle_timeout siwc_transport_error siwc_request_rejected
+response_limit_reached stream_invalid response_failed response_refused
+response_incomplete completion_invalid stream_read_error stream_incomplete
+""".split())
+
+
+class GatewayError(ValueError):
+    def __init__(self, value):
+        self.code = value if isinstance(value, str) and value in GATEWAY_CODES else 'gateway_error'
+        super().__init__(self.code)
+
+
+class ProbeFailure(ValueError):
+    pass
+
+
+def gateway_code(item):
+    if not isinstance(item, dict) or not isinstance(item.get('error'), dict):
+        return None
+    return item['error'].get('code')
+
+
 def events(response):
     """Dispatch complete SSE data events. A blank line completes the event."""
     fields = []
@@ -35,17 +65,16 @@ def check_arrivals(chars, arrivals):
         print(f"Text arrival offsets (seconds): first 0.000, "
               f"middle {arrivals[len(arrivals) // 2] - arrivals[0]:.3f}, last {span:.3f}")
     if chars < 1000:
-        raise ValueError("long-output fixture produced fewer than 1000 characters")
+        raise ProbeFailure("long_output_too_short")
     if not any(t - arrivals[0] >= 0.1 and arrivals[-1] - t >= 0.1 for t in arrivals[1:-1]):
-        raise ValueError("incremental delivery inconclusive: need three text arrivals "
-                         "spaced at least 100 ms apart")
+        raise ProbeFailure("incremental_delivery_inconclusive")
 
 
-def turn(messages, measure_stream=False):
+def turn(messages, measure_stream=False, timeout=130):
     model = os.environ["ROUTEINLET_MODEL"]
     payload = {"model": model, "messages": messages, "stream": True}
     request = urllib.request.Request(
-        "http://127.0.0.1:8787/v1/chat/completions",
+        os.environ.get("ROUTEINLET_URL", "http://127.0.0.1:8787") + "/v1/chat/completions",
         data=json.dumps(payload).encode(),
         headers={"Authorization": "Bearer " + os.environ["ROUTEINLET_KEY"],
                  "Content-Type": "application/json"},
@@ -54,7 +83,17 @@ def turn(messages, measure_stream=False):
     models = set()
     arrivals = []
     finished = False
-    with urllib.request.urlopen(request, timeout=130) as response:
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        try:
+            code = gateway_code(json.loads(exc.read(4096)))
+        except (ValueError, OSError):
+            code = None
+        finally:
+            exc.close()
+        raise GatewayError(code) from None
+    with response:
         print("request", response.headers["Gateway-Request-Id"],
               "funding", response.headers["Gateway-Billing-Source"])
         for data in events(response):
@@ -68,7 +107,7 @@ def turn(messages, measure_stream=False):
                 return answer
             chunk = json.loads(data)
             if "error" in chunk:
-                raise ValueError("upstream stream error")
+                raise GatewayError(gateway_code(chunk))
             if chunk.get("model"):
                 models.add(chunk["model"])
             choices = chunk.get("choices", [])
@@ -93,25 +132,29 @@ def turn(messages, measure_stream=False):
                         arrivals.append(time.monotonic())
                 if reason == "stop":
                     finished = True
-    raise ValueError("stream closed before [DONE]")
+    raise ProbeFailure("stream_closed_before_done")
 
 
-def main():
+def main(on_stage=None, timeout=130):
+    stage = on_stage or (lambda value: None)
     reference = secrets.token_hex(6)
     history = [
         {"role": "system", "content": "Follow the requested answer format exactly."},
         {"role": "user", "content": f"My reference is {reference}. Reply only with OK."},
     ]
-    first = turn(history)
+    stage("turn1")
+    first = turn(history, timeout=timeout)
     if first.strip() != "OK":
-        raise ValueError("first turn failed its answer-format check")
+        raise ProbeFailure("answer_format_failed")
     history.extend([{"role": "assistant", "content": first},
                     {"role": "user", "content": "Reply only with my reference."}])
-    if turn(history).strip() != reference:
-        raise ValueError("second turn failed the history check")
+    stage("turn2")
+    if turn(history, timeout=timeout).strip() != reference:
+        raise ProbeFailure("history_check_failed")
     print("Two-turn history passed.")
+    stage("long_output")
     turn([{"role": "user", "content": "Write a 400-word guide to growing tomatoes "
-           "from seed. Cover planting, watering, and transplanting."}], measure_stream=True)
+           "from seed. Cover planting, watering, and transplanting."}], measure_stream=True, timeout=timeout)
     print("Incremental text observed at the application. Verify included usage separately.")
 
 

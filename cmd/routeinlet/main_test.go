@@ -33,7 +33,7 @@ func TestForwardAndCancel(t *testing.T) {
 		close(stopped)
 	}))
 	defer up.Close()
-	app := httptest.NewServer(gateway{up.URL, "pilot", "local", "transport", up.Client()})
+	app := httptest.NewServer(gateway{endpoint: up.URL, model: "pilot", key: "local", upstreamKey: "transport", client: up.Client()})
 	defer app.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
@@ -78,7 +78,7 @@ func TestRateLimitSingleAttempt(t *testing.T) {
 	attempts := 0
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { attempts++; w.WriteHeader(429) }))
 	defer up.Close()
-	g := gateway{up.URL, "pilot", "local", "transport", up.Client()}
+	g := gateway{endpoint: up.URL, model: "pilot", key: "local", upstreamKey: "transport", client: up.Client()}
 	w := httptest.NewRecorder()
 	g.ServeHTTP(w, makeRequest(context.Background(), "http://test", history))
 	if attempts != 1 || w.Code != 429 || !strings.Contains(w.Body.String(), "rate_limit_cause_unknown") {
@@ -102,7 +102,7 @@ func TestConnectorStreamCompletion(t *testing.T) {
 				fmt.Fprint(w, partial+tc.suffix)
 			}))
 			defer up.Close()
-			app := httptest.NewServer(gateway{up.URL, "pilot", "local", "transport", up.Client()})
+			app := httptest.NewServer(gateway{endpoint: up.URL, model: "pilot", key: "local", upstreamKey: "transport", client: up.Client()})
 			defer app.Close()
 			res, err := app.Client().Do(makeRequest(context.Background(), app.URL, history))
 			if err != nil {
@@ -134,7 +134,7 @@ func TestCompletionWithoutUpstreamClose(t *testing.T) {
 		}
 	}))
 	defer up.Close()
-	app := httptest.NewServer(gateway{up.URL, "pilot", "local", "transport", up.Client()})
+	app := httptest.NewServer(gateway{endpoint: up.URL, model: "pilot", key: "local", upstreamKey: "transport", client: up.Client()})
 	defer app.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

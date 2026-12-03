@@ -31,7 +31,7 @@ func TestDuplicateKeysNeverReachConnector(t *testing.T) {
 				attempts++
 				return &http.Response{StatusCode: 500, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 			})}
-			g := gateway{"http://connector", "pilot", "local", "transport", client}
+			g := gateway{endpoint: "http://connector", model: "pilot", key: "local", upstreamKey: "transport", client: client}
 			w := httptest.NewRecorder()
 			g.ServeHTTP(w, makeRequest(context.Background(), "http://test", tc.body))
 			var response struct {
@@ -94,7 +94,7 @@ func TestStreamStopsAtTerminalEvent(t *testing.T) {
 						return &http.Response{StatusCode: 200, Body: body, Header: http.Header{"Content-Type": {"text/event-stream"}}}, nil
 					})}
 					w := httptest.NewRecorder()
-					gateway{"http://connector", "pilot", "local", "transport", client}.ServeHTTP(w, makeRequest(context.Background(), "http://test", history))
+					gateway{endpoint: "http://connector", model: "pilot", key: "local", upstreamKey: "transport", client: client}.ServeHTTP(w, makeRequest(context.Background(), "http://test", history))
 					want := wire
 					// A terminal CR dispatches the event immediately. If its optional
 					// LF is in the next read, closing here still leaves valid SSE.

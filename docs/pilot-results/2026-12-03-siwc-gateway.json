@@ -1,0 +1,11 @@
+{
+  "billing_attribution": "unverified",
+  "idle_timeout_seconds": 120,
+  "qualification_kind": "siwc_gateway_text",
+  "reason": "history_and_incremental_stream_passed",
+  "recorded_at": "2026-12-03T10:25:21.413807+00:00",
+  "refresh": "not_run",
+  "result": "passed",
+  "schema": 2,
+  "stage": "completed"
+}
