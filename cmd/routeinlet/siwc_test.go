@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -313,7 +315,7 @@ func TestSIWCThreeAttemptsAndRejections(t *testing.T) {
 			t.Fatal(w.Code)
 		}
 	}
-	if gets != 3 || posts != 3 {
+	if gets != 1 || posts != 3 {
 		t.Fatalf("unexpected dispatch counts %d %d", gets, posts)
 	}
 }
@@ -326,5 +328,159 @@ func TestSIWCTransportPolicy(t *testing.T) {
 	}
 	if client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
 		t.Fatal("redirect allowed")
+	}
+}
+
+func TestSIWCIdleProgressAndStalls(t *testing.T) {
+	for _, mode := range []string{"progress", "headers_stall", "body_stall"} {
+		t.Run(mode, func(t *testing.T) {
+			s := siwcFixture()
+			s.idleTimeout = 200 * time.Millisecond
+			cancelled := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					io.WriteString(w, `{"models":[{"slug":"test-model","visibility":"list"}]}`)
+					return
+				}
+				io.Copy(io.Discard, r.Body)
+				if mode == "headers_stall" {
+					<-r.Context().Done()
+					close(cancelled)
+					return
+				}
+				if mode == "body_stall" {
+					io.WriteString(w, siwcText)
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					close(cancelled)
+					return
+				}
+				// Several silence windows elapse in total, but regular progress keeps
+				// this response alive, including comments before the first text.
+				for i := 0; i < 12; i++ {
+					io.WriteString(w, ": thinking\n\n")
+					w.(http.Flusher).Flush()
+					time.Sleep(30 * time.Millisecond)
+				}
+				io.WriteString(w, siwcText+siwcDone)
+			}))
+			defer upstream.Close()
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			defer transport.CloseIdleConnections()
+			s.client = &http.Client{Transport: siwcRoundTrip(func(r *http.Request) (*http.Response, error) {
+				copy := r.Clone(r.Context())
+				copy.URL.Scheme = "http"
+				copy.URL.Host = strings.TrimPrefix(upstream.URL, "http://")
+				return transport.RoundTrip(copy)
+			})}
+			w := httptest.NewRecorder()
+			gateway{key: "local-key", model: "test-model", siwc: s}.ServeHTTP(w, siwcRequest(siwcBody))
+			if mode == "progress" {
+				if !strings.Contains(w.Body.String(), "[DONE]") || !strings.Contains(w.Body.String(), ": upstream activity") {
+					t.Fatal(w.Body.String())
+				}
+			} else {
+				if !strings.Contains(w.Body.String(), "idle_timeout") || strings.Contains(w.Body.String(), "[DONE]") {
+					t.Fatal(w.Body.String())
+				}
+				select {
+				case <-cancelled:
+				case <-time.After(time.Second):
+					t.Fatal("idle did not cancel upstream")
+				}
+			}
+		})
+	}
+}
+
+func TestSIWCSessionDrainsActiveRequest(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		io.WriteString(w, "completed")
+	})}
+	go func() { finished <- serveSIWCSession(srv, listener, time.Now().Add(150*time.Millisecond)) }()
+	answer := make(chan string, 1)
+	go func() {
+		res, err := http.Get("http://" + listener.Addr().String())
+		if err != nil {
+			answer <- "failed"
+			return
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		answer <- string(b)
+	}()
+	<-started
+	// Wait for listener closure, not an assumed scheduler timing.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp4", listener.Addr().String(), 50*time.Millisecond)
+		if err != nil {
+			break
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("listener stayed open")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-finished:
+		close(release)
+		t.Fatal("Serve returned before active request finished")
+	default:
+	}
+	close(release)
+	if got := <-answer; got != "completed" {
+		t.Fatal(got)
+	}
+	if err := <-finished; !errors.Is(err, http.ErrServerClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestSIWCIdleConfiguration(t *testing.T) {
+	for _, raw := range []string{"0", "-1", "1801", "invalid"} {
+		if _, err := siwcIdleSetting(raw); err == nil {
+			t.Fatal(raw)
+		}
+	}
+	if d, err := siwcIdleSetting(""); err != nil || d != 2*time.Minute {
+		t.Fatal(d, err)
+	}
+	if d, err := siwcIdleSetting("300"); err != nil || d != 5*time.Minute {
+		t.Fatal(d, err)
+	}
+}
+
+type siwcDeadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (w *siwcDeadlineWriter) SetWriteDeadline(d time.Time) error {
+	w.deadlines = append(w.deadlines, d)
+	return nil
+}
+func TestSIWCWritesRefreshDeadlineAndRoleOnce(t *testing.T) {
+	s := siwcFixture()
+	s.catalogModel = "test-model"
+	s.client = &http.Client{Transport: siwcRoundTrip(func(*http.Request) (*http.Response, error) { return siwcReply(200, siwcText+siwcText+siwcDone), nil })}
+	w := &siwcDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	gateway{key: "local-key", model: "test-model", siwc: s}.ServeHTTP(w, siwcRequest(siwcBody))
+	if len(w.deadlines) != 4 || strings.Count(w.Body.String(), `"role":"assistant"`) != 1 {
+		t.Fatal("write deadlines or role repetition")
+	}
+	for _, d := range w.deadlines {
+		if time.Until(d) < 29*time.Second || time.Until(d) > siwcWriteTimeout {
+			t.Fatal(d)
+		}
 	}
 }

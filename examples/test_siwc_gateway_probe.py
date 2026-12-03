@@ -27,3 +27,32 @@ class GatewayReportTest(unittest.TestCase):
                     with self.assertRaises(FileExistsError):
                         gateway_probe.main()
                     run.assert_called_once()
+
+    def test_failure_stage_and_allowlisted_gateway_code(self):
+        for failure_stage in ('turn1', 'turn2', 'long_output'):
+            for supplied, expected in [('idle_timeout', 'idle_timeout'),
+                                       ('secret_account_identifier', 'gateway_error')]:
+                with self.subTest(stage=failure_stage, code=expected), tempfile.TemporaryDirectory() as root:
+                    report = Path(root) / 'report.json'
+                    calls, reference = [], []
+
+                    def turn(messages, **kwargs):
+                        stage = ('turn1', 'turn2', 'long_output')[len(calls)]
+                        calls.append(stage)
+                        if stage == failure_stage:
+                            raise gateway_probe.probe.GatewayError(supplied)
+                        if stage == 'turn1':
+                            reference.append(messages[1]['content'].split()[3].rstrip('.'))
+                            return 'OK'
+                        return reference[0]
+
+                    with mock.patch('sys.argv', ['probe', '--report', str(report)]), \
+                         mock.patch.object(gateway_probe.probe, 'turn', side_effect=turn), \
+                         mock.patch.dict(os.environ, {}, clear=True), \
+                         contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(gateway_probe.main(), 1)
+                    result = json.loads(report.read_text())
+                    self.assertEqual(result['stage'], failure_stage)
+                    self.assertEqual(result['gateway_error'], expected)
+                    self.assertNotIn('secret_account_identifier', report.read_text())
+                    self.assertEqual(calls[-1], failure_stage)

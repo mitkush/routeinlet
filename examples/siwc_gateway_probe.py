@@ -5,6 +5,7 @@ import datetime as dt
 import io
 import json
 import os
+import urllib.error
 
 import probe
 
@@ -16,18 +17,43 @@ def main():
     # Claim the report before any request, so accidental reruns do not dispatch.
     fd = os.open(args.report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     report = {
-        'schema': 1, 'qualification_kind': 'siwc_gateway_text',
-        'result': 'failed', 'reason': 'gateway_probe_failed',
+        'schema': 2, 'qualification_kind': 'siwc_gateway_text',
+        'stage': 'setup', 'result': 'failed', 'reason': 'gateway_probe_failed',
         'billing_attribution': 'unverified', 'refresh': 'not_run',
         'recorded_at': dt.datetime.now(dt.timezone.utc).isoformat(),
     }
     os.environ['ROUTEINLET_URL'] = 'http://127.0.0.1:8788'
+    def stage(value):
+        if value in ('turn1', 'turn2', 'long_output'):
+            report['stage'] = value
+
     try:
+        # Match the gateway setting; leave room for the initial catalog and
+        # for receiving the gateway's fixed idle_timeout error before this
+        # client's own socket timeout. Neither is a total stream lifetime.
+        idle = int(os.environ.get('ROUTEINLET_SIWC_IDLE_SECONDS', '120'))
+        if not 1 <= idle <= 1800:
+            raise probe.ProbeFailure('idle_setting_invalid')
+        report['idle_timeout_seconds'] = idle
         # Suppress request IDs, model output and arbitrary transport exceptions.
         with contextlib.redirect_stdout(io.StringIO()):
-            probe.main()
-        report.update(result='passed', reason='history_and_incremental_stream_passed')
-    except (Exception, KeyboardInterrupt):
+            probe.main(on_stage=stage, timeout=idle + 60)
+        report.update(result='passed', stage='completed', reason='history_and_incremental_stream_passed')
+    except probe.GatewayError as exc:
+        report['reason'] = 'gateway_rejected_or_interrupted'
+        report['gateway_error'] = exc.code
+    except probe.ProbeFailure as exc:
+        allowed = {'answer_format_failed', 'history_check_failed',
+                   'long_output_too_short', 'incremental_delivery_inconclusive',
+                   'idle_setting_invalid'}
+        report['reason'] = str(exc) if str(exc) in allowed else 'gateway_probe_failed'
+    except urllib.error.URLError as exc:
+        report['reason'] = 'client_timeout' if isinstance(exc.reason, TimeoutError) else 'client_transport_error'
+    except TimeoutError:
+        report['reason'] = 'client_timeout'
+    except KeyboardInterrupt:
+        report['reason'] = 'cancelled'
+    except Exception:
         pass
     finally:
         with os.fdopen(fd, 'w') as out:

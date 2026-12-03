@@ -38,3 +38,18 @@ class ProbeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inconclusive"):
             self.run_turn(wire, [1, 1.001, 1.002])
         self.assertEqual(self.run_turn(wire, [1, 1.2, 1.4]), fragment * 3)
+
+    def test_http_and_sse_error_codes_are_allowlisted(self):
+        import urllib.error
+        for supplied, expected in [('response_limit_reached', 'response_limit_reached'),
+                                   ('private_subject_123', 'gateway_error')]:
+            body = json.dumps({'error': {'code': supplied, 'message': 'private reply'}})
+            with self.assertRaises(probe.GatewayError) as caught:
+                self.run_turn('data: ' + body + '\n\n')
+            self.assertEqual(caught.exception.code, expected)
+            exc = urllib.error.HTTPError('http://localhost', 502, 'bad', {}, io.BytesIO(body.encode()))
+            with patch.dict(os.environ, ROUTEINLET_KEY='test', ROUTEINLET_MODEL='test'), \
+                 patch('urllib.request.urlopen', side_effect=exc), \
+                 self.assertRaises(probe.GatewayError) as caught:
+                probe.turn([])
+            self.assertEqual(caught.exception.code, expected)

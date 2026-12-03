@@ -15,8 +15,10 @@ is sent in the Responses input array. Extra parameters (including tools,
 temperature, max_tokens and stream_options), nontext inputs and other roles
 are rejected before any upstream request. The configured model must match.
 
-Each admitted request performs one GET to `https://api.openai.com/v1/models`,
-checks the selected slug has visibility `list`, and then performs at most one
+The first admitted request performs one GET to `https://api.openai.com/v1/models`,
+checks the selected slug has visibility `list`, and caches that successful
+check for this session and credential. Failed checks are not cached. Every
+admitted request then performs at most one
 POST to `https://api.openai.com/v1/responses` with `store:false, stream:true`.
 It uses the same in-memory standalone access token for both calls. There are
 no proxy settings, redirects, automatic retries or alternate credentials.
@@ -27,16 +29,32 @@ Text deltas become chat-completion chunks. A normal `stop` and `[DONE]` require
 text plus a complete `response.completed` frame with status `completed`.
 `response.incomplete`, `response.failed`, malformed streams and premature EOF
 never get a normal stop. After text, fixed error codes are sent as SSE errors;
-clients must reject an error or EOF without `[DONE]`. Before text they are JSON
-errors. Missing Content-Type is tolerated only by parsing actual SSE frames.
+clients must reject an error or EOF without `[DONE]`. Before the stream starts they are JSON
+errors. Validated nontext events and upstream comments produce content-free
+SSE activity comments so the client knows the connection is alive. No upstream
+metadata or reasoning text is exposed. Missing Content-Type is tolerated only by parsing actual SSE frames.
 Response bodies, credentials and provider error messages are never logged.
 Cancellation closes upstream work; it is not proof that server generation or
 account consumption stopped immediately.
 
-A request has a 30-second total deadline across catalog and inference, a 4 MiB
-catalog cap, a 256 KiB stream cap and a 32 KiB event cap. These are local resource
-limits, **not server-side output-token or spending caps**. Long outputs can fail
-these bounds. No unsupported `max_output_tokens` parameter is sent.
+The catalog has a separate 30-second deadline. Inference has **no total duration
+limit**: a silence watchdog starts before dispatch (including waiting for response
+headers), then resets on each upstream body read. Its default is 120 seconds.
+Set `ROUTEINLET_SIWC_IDLE_SECONDS` to an integer from 1 to 1800 to change it;
+use the same value in both terminals. Silent thinking can trigger this local
+heuristic; it is not a provider-guaranteed thinking limit. `idle_timeout` is
+reported explicitly. Upstream heartbeats count as activity but never as text
+or successful completion. User cancellation still cancels upstream immediately.
+
+Connection and TLS establishment retain short timeouts. Each downstream write
+and flush has a fresh 30-second deadline so an unread response cannot block
+forever; there is no fixed server WriteTimeout cutting off a long answer.
+The test wrapper's socket inactivity timeout is the configured silence interval
+plus 60 seconds (room for catalog lookup and a gateway error). No total answer
+duration is imposed by the wrapper. A 4 MiB catalog cap, a 256 KiB stream cap and
+a 32 KiB event cap remain. These are local resource
+limits, **not server-side output-token or spending caps**. Long outputs can
+still hit the size cap. No unsupported `max_output_tokens` parameter is sent.
 
 Contract references checked 3 December 2026:
 - [Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
@@ -59,11 +77,17 @@ serialized one at a time. Each attempt consumes a slot even if its catalog
 check, transport or inference fails. Invalid app requests do not consume slots.
 Restarting requires another interactive confirmation. This is an owner-run
 session budget, not a durable quota or a machine-verified billing control.
-The server closes after 15 minutes; admission requires 30 seconds left.
+At 15 minutes, the server stops accepting connections and new requests, then
+waits for the active answer to finish (or hit silence/size/cancellation limits).
+The foreground process stays alive during this drain; keep the saved credit
+switch OFF until it exits. Expiry during the catalog check prevents the
+inference POST; an inference already dispatched can finish.
 A busy request is rejected, not queued. No automatic retry is appropriate.
 
 Expiry is checked at startup, admission and again before inference, with a
-90-second margin. Expired/expiring tokens fail closed. The token is never
+90-second admission margin. Since answer duration is unbounded, this margin
+is not a promise that the token remains valid for the entire stream; a provider
+rejection is surfaced without refreshing or retrying. Expired/expiring tokens fail closed. The token is never
 refreshed, rewritten or reread during this session. Obtain a new standalone
 sign-in in a new directory when necessary. `Gateway-Billing-Source: unknown`
 remains honest; `Gateway-Funding-Evidence` records only owner-confirmed control,
@@ -97,6 +121,7 @@ isolated profile. Browser sign-in remains entirely on your Mac.
   openssl rand -hex 32 > "$RUN_ROOT/gateway.key"
   export ROUTEINLET_KEY="$(cat "$RUN_ROOT/gateway.key")"
   export ROUTEINLET_MODEL=gpt-6.1-sol
+  export ROUTEINLET_SIWC_IDLE_SECONDS=120
   ./routeinlet start-siwc "$RUN_ROOT/profile"
 )
 ```
@@ -121,6 +146,7 @@ Once it says the gateway is listening, in terminal 2:
   esac
   export ROUTEINLET_KEY="$(cat "$RUN_ROOT/gateway.key")"
   export ROUTEINLET_MODEL=gpt-6.1-sol
+  export ROUTEINLET_SIWC_IDLE_SECONDS=120
   python3 "$RUN_ROOT/source/examples/siwc_gateway_probe.py" \
     --report "$RUN_ROOT/profile/gateway-report.json"
 )
@@ -129,7 +155,11 @@ Once it says the gateway is listening, in terminal 2:
 This runs the existing probe's two-turn history and incremental long-output
 checks: three POSTs total, with no retries. Share **only gateway-report.json**.
 A pass does not prove refresh, long-lived operation or billing attribution.
-A failure needs review; do not loop the probe or automatically restart. The
+A failed schema-2 report identifies `stage` (`turn1`, `turn2`, `long_output`,
+or `setup`) and, when available, an explicitly allowlisted `gateway_error`.
+Unknown codes become `gateway_error`; exception text and response contents are
+never copied. Successful reports use stage `completed`. `idle_timeout_seconds`
+records the local setting. A failure needs review; do not loop the probe or automatically restart. The
 wrapper claims its report path before dispatch and refuses to overwrite it.
 If it is interrupted before writing, an empty report is not a pass.
 

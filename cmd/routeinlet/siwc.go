@@ -13,13 +13,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const siwcConfirmation = "PERSONAL ACCOUNT: SAVED APP CREDIT USE IS OFF"
-const siwcDuration = 30 * time.Second
+const siwcCatalogTimeout = 30 * time.Second
+const siwcDefaultIdleTimeout = 2 * time.Minute
+const siwcWriteTimeout = 30 * time.Second
 const siwcSessionDuration = 15 * time.Minute
 const siwcLimit = 256 * 1024
 const siwcEventLimit = 32 * 1024
@@ -39,7 +42,7 @@ func (c siwcCredential) usable(now time.Time) string {
 	if !now.Before(c.ExpiresAt) {
 		return "access_token_expired"
 	}
-	if !now.Add(siwcDuration + time.Minute).Before(c.ExpiresAt) {
+	if !now.Add(siwcCatalogTimeout + time.Minute).Before(c.ExpiresAt) {
 		return "access_token_expiring"
 	}
 	return ""
@@ -94,12 +97,14 @@ func loadSIWC(profile string) (siwcCredential, error) {
 // its slot, including catalog rejection, cancellation and uncertain transport.
 // Nothing writes or refreshes the credential; restart requires fresh confirmation.
 type siwcSession struct {
-	credential siwcCredential
-	until      time.Time
-	mu         sync.Mutex
-	busy       bool
-	remaining  int
-	client     *http.Client
+	credential   siwcCredential
+	until        time.Time
+	mu           sync.Mutex
+	busy         bool
+	remaining    int
+	client       *http.Client
+	idleTimeout  time.Duration
+	catalogModel string
 }
 
 func newSIWCClient() *http.Client {
@@ -113,7 +118,7 @@ func newSIWCClient() *http.Client {
 func (s *siwcSession) admit() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !time.Now().Add(siwcDuration).Before(s.until) {
+	if !time.Now().Before(s.until) {
 		return "funding_confirmation_expired"
 	}
 	if code := s.credential.usable(time.Now()); code != "" {
@@ -149,8 +154,19 @@ func (s *siwcSession) request(ctx context.Context, method, path string, body []b
 }
 
 func (s *siwcSession) catalog(ctx context.Context, model string) string {
+	s.mu.Lock()
+	cached := s.catalogModel == model
+	s.mu.Unlock()
+	if cached {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, siwcCatalogTimeout)
+	defer cancel()
 	res, err := s.request(ctx, "GET", "/v1/models", nil)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "catalog_timeout"
+		}
 		return "catalog_transport_error"
 	}
 	defer res.Body.Close()
@@ -163,6 +179,9 @@ func (s *siwcSession) catalog(ctx context.Context, model string) string {
 		return "catalog_too_large"
 	}
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "catalog_timeout"
+		}
 		return "catalog_transport_error"
 	}
 	var cat struct {
@@ -176,6 +195,9 @@ func (s *siwcSession) catalog(ctx context.Context, model string) string {
 	}
 	for _, m := range cat.Models {
 		if m.Slug == model && m.Visibility == "list" {
+			s.mu.Lock()
+			s.catalogModel = model
+			s.mu.Unlock()
 			return ""
 		}
 	}
@@ -209,30 +231,36 @@ func (g gateway) serveSIWC(w http.ResponseWriter, r *http.Request, body []byte) 
 	defer func() { s.mu.Lock(); s.busy = false; s.mu.Unlock() }()
 	w.Header().Set("Gateway-Funding-Evidence", "documented_credit_block_owner_confirmed")
 	// Billing-Source stays unknown: an owner assertion is not request attribution.
-	ctx, cancel := context.WithTimeout(r.Context(), siwcDuration)
-	defer cancel()
+	ctx := r.Context()
 	if code := s.catalog(ctx, g.model); code != "" {
 		problem(w, 502, code, "")
 		return
 	}
 	if ctx.Err() != nil {
-		problem(w, 504, "siwc_deadline_or_cancelled", "")
+		problem(w, 499, "request_cancelled", "")
 		return
 	}
 	if code := s.credential.usable(time.Now()); code != "" {
 		problem(w, 409, code, "")
 		return
 	}
-	if !time.Now().Add(siwcDuration).Before(s.until) {
+	if !time.Now().Before(s.until) {
 		problem(w, 409, "funding_confirmation_expired", "")
 		return
 	}
-	res, err := s.request(ctx, "POST", "/v1/responses", siwcPayload(body))
+	idle := s.idleTimeout
+	if idle == 0 {
+		idle = siwcDefaultIdleTimeout
+	}
+	watch := newSIWCIdle(ctx, idle)
+	defer watch.stop()
+	res, err := s.request(watch.ctx, "POST", "/v1/responses", siwcPayload(body))
 	if err != nil {
-		problem(w, 502, "siwc_transport_error", "")
+		problem(w, 502, watch.reason("siwc_transport_error"), "")
 		return
 	}
 	defer res.Body.Close()
+	watch.touch()
 	if res.StatusCode != 200 {
 		status := res.StatusCode
 		if status < 400 || status > 599 {
@@ -241,21 +269,35 @@ func (g gateway) serveSIWC(w http.ResponseWriter, r *http.Request, body []byte) 
 		problem(w, status, "siwc_request_rejected", "")
 		return
 	}
-	started := false
-	send := func(delta map[string]string, finish any) error {
+	started, roleSent := false, false
+	control := http.NewResponseController(w)
+	write := func(b []byte) error {
+		if err := control.SetWriteDeadline(time.Now().Add(siwcWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
 		if !started {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-store")
 			started = true
 		}
-		chunk := map[string]any{"id": "chatcmpl-" + w.Header().Get("Gateway-Request-Id"), "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": g.model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
-		b, _ := json.Marshal(chunk)
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+		if _, err := w.Write(b); err != nil {
 			return err
 		}
-		return http.NewResponseController(w).Flush()
+		return control.Flush()
 	}
-	code := translateSIWC(res.Body, func(text string) error { return send(map[string]string{"role": "assistant", "content": text}, nil) })
+	send := func(delta map[string]string, finish any) error {
+		if !roleSent {
+			delta["role"] = "assistant"
+			roleSent = true
+		}
+		chunk := map[string]any{"id": "chatcmpl-" + w.Header().Get("Gateway-Request-Id"), "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": g.model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
+		b, _ := json.Marshal(chunk)
+		return write(append(append([]byte("data: "), b...), '\n', '\n'))
+	}
+	code := translateSIWCProgress(&siwcIdleReader{reader: res.Body, watch: watch}, func(text string) error { return send(map[string]string{"content": text}, nil) }, func() error { return write([]byte(": upstream activity\n\n")) })
+	// Once parsing ends, no watchdog is needed during final downstream writes.
+	code = watch.reason(code)
+	watch.stop()
 	if code != "" {
 		if !started {
 			problem(w, 502, code, "")
@@ -263,15 +305,13 @@ func (g gateway) serveSIWC(w http.ResponseWriter, r *http.Request, body []byte) 
 		}
 		// Explicit fixed error and no [DONE] / normal finish after partial output.
 		b, _ := json.Marshal(map[string]any{"error": map[string]string{"code": code}})
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-		_ = http.NewResponseController(w).Flush()
+		_ = write(append(append([]byte("data: "), b...), '\n', '\n'))
 		return
 	}
 	if send(map[string]string{}, "stop") != nil {
 		return
 	}
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	_ = http.NewResponseController(w).Flush()
+	_ = write([]byte("data: [DONE]\n\n"))
 }
 
 // Parse actual SSE framing even when Content-Type is absent (observed live).
@@ -301,6 +341,10 @@ func siwcLines(data []byte, atEOF bool) (int, []byte, error) {
 }
 
 func translateSIWC(reader io.Reader, emit func(string) error) string {
+	return translateSIWCProgress(reader, emit, func() error { return nil })
+}
+
+func translateSIWCProgress(reader io.Reader, emit func(string) error, activity func() error) string {
 	limited := &io.LimitedReader{R: reader, N: siwcLimit + 1}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 1024), siwcEventLimit+1)
@@ -318,6 +362,11 @@ func translateSIWC(reader io.Reader, emit func(string) error) string {
 			return "response_limit_reached"
 		}
 		if line != "" {
+			if strings.HasPrefix(line, ":") {
+				if activity() != nil {
+					return "downstream_interrupted"
+				}
+			}
 			if strings.HasPrefix(line, "data:") {
 				data = append(data, strings.TrimPrefix(line[5:], " "))
 			} else if !(strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") || strings.HasPrefix(line, "id:") || strings.HasPrefix(line, "retry:")) {
@@ -364,6 +413,12 @@ func translateSIWC(reader io.Reader, emit func(string) error) string {
 				return "completion_invalid"
 			}
 			return ""
+		default:
+			// No metadata or reasoning content is exposed; the comment keeps
+			// downstream idle timers aware of validated upstream activity.
+			if activity() != nil {
+				return "downstream_interrupted"
+			}
 		}
 	}
 	if limited.N <= 0 {
@@ -376,6 +431,10 @@ func translateSIWC(reader io.Reader, emit func(string) error) string {
 }
 
 func startSIWC(profile string) error {
+	idle, err := siwcIdleSetting(os.Getenv("ROUTEINLET_SIWC_IDLE_SECONDS"))
+	if err != nil {
+		return err
+	}
 	model, key := os.Getenv("ROUTEINLET_MODEL"), os.Getenv("ROUTEINLET_KEY")
 	if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$`).MatchString(model) || len(key) < 32 {
 		return errors.New("set ROUTEINLET_MODEL and ROUTEINLET_KEY (at least 32 characters)")
@@ -409,15 +468,116 @@ func startSIWC(profile string) error {
 	if code := c.usable(time.Now()); code != "" {
 		return errors.New(code)
 	}
-	s := &siwcSession{credential: c, until: time.Now().Add(siwcSessionDuration), remaining: 3, client: newSIWCClient()}
+	s := &siwcSession{credential: c, until: time.Now().Add(siwcSessionDuration), remaining: 3, client: newSIWCClient(), idleTimeout: idle}
 	g := gateway{model: model, key: key, siwc: s}
-	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 40 * time.Second}
-	timer := time.AfterFunc(siwcSessionDuration, func() { _ = srv.Close() })
-	defer timer.Stop()
+	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second}
 	fmt.Fprintln(tty, "SIWC gateway on 127.0.0.1:8788; 3 requests / 15 minutes; billing attribution unknown. Ctrl-C stops it.")
-	err = srv.Serve(listener)
+	err = serveSIWCSession(srv, listener, s.until)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+// Session expiry closes listeners and idle connections, but waits for active
+// handlers. Admission and pre-POST checks prevent new inference after expiry.
+func serveSIWCSession(srv *http.Server, listener net.Listener, until time.Time) error {
+	timer := time.NewTimer(time.Until(until))
+	defer timer.Stop()
+	stop, drained := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(drained)
+		select {
+		case <-timer.C:
+			_ = srv.Shutdown(context.Background())
+		case <-stop:
+		}
+	}()
+	err := srv.Serve(listener)
+	close(stop)
+	<-drained // Serve returns before Shutdown has finished draining.
+	return err
+}
+
+func siwcIdleSetting(raw string) (time.Duration, error) {
+	if raw == "" {
+		return siwcDefaultIdleTimeout, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > 1800 {
+		return 0, errors.New("ROUTEINLET_SIWC_IDLE_SECONDS must be 1..1800")
+	}
+	return time.Duration(n) * time.Second, nil
+}
+
+var errSIWCIdle = errors.New("idle_timeout")
+
+// Read progress (including SSE comments) resets silence, not total lifetime.
+// A mutex prevents a timer already firing from cancelling a newer read window.
+type siwcIdle struct {
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	mu       sync.Mutex
+	timer    *time.Timer
+	last     time.Time
+	duration time.Duration
+	stopped  bool
+}
+
+func newSIWCIdle(parent context.Context, duration time.Duration) *siwcIdle {
+	ctx, cancel := context.WithCancelCause(parent)
+	w := &siwcIdle{ctx: ctx, cancel: cancel, last: time.Now(), duration: duration}
+	w.timer = time.AfterFunc(duration, w.expire)
+	return w
+}
+func (w *siwcIdle) expire() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
+	left := w.duration - time.Since(w.last)
+	if left > 0 {
+		w.timer.Reset(left)
+		return
+	}
+	w.stopped = true
+	w.cancel(errSIWCIdle)
+}
+func (w *siwcIdle) touch() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.stopped {
+		w.last = time.Now()
+		w.timer.Reset(w.duration)
+	}
+}
+func (w *siwcIdle) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stopped = true
+	w.timer.Stop()
+	w.cancel(context.Canceled)
+}
+func (w *siwcIdle) reason(fallback string) string {
+	if errors.Is(context.Cause(w.ctx), errSIWCIdle) {
+		return "idle_timeout"
+	}
+	if w.ctx.Err() != nil {
+		return "request_cancelled"
+	}
+	return fallback
+}
+
+type siwcIdleReader struct {
+	reader io.Reader
+	watch  *siwcIdle
+}
+
+func (r *siwcIdleReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 {
+		r.watch.touch()
+	}
+	return n, err
 }
