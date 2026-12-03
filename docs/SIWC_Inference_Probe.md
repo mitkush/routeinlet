@@ -90,3 +90,7 @@ The public report now records two fixed labels after an HTTP 200 inference respo
 - `body_shape`: the first non-blank body line classified as `sse_fields` (`data:`, `event:`, `id:`, `retry:` or a `:` comment), `json_object`, `empty` or `other`. The line itself is never stored.
 
 An SSE-shaped body is parsed even under an unexpected label. Success still requires output text plus `response.completed` with `completed` status, within the same 30-second, 256 KiB and 32 KiB limits. Any other shape under a non-SSE label stops with `stream_content_type_invalid` and no retry.
+
+## Recorded outcome
+
+The owner's third 3 December run used probe commit `f28456b`, the same personal account as the second run and credit use confirmed OFF. It passed. `POST /v1/responses` returned HTTP 200 with no `Content-Type` header (`content_type: missing`) and an SSE body (`body_shape: sse_fields`). The stream ended with `response.completed`. The [redacted report](pilot-results/2026-12-03-siwc-inference.json) records `funding: documented_credit_block_owner_confirmed` and `billing_attribution: unverified`. This is one owner-run request, not machine-verified billing, refresh behavior or gateway integration.
