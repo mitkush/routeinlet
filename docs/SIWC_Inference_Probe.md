@@ -18,7 +18,7 @@ The standalone qualification artifact is trusted local output from the verified 
 
 A permanent .inference-attempted marker is created before discovery. Failures, cancellation, uncertain delivery and crashes consume that attempt. Do not remove this marker or repeat dispatch from the same profile. Expiry or funding failures before the marker make no network calls.
 
-The fixed prompt asks for Hello, world! The request uses stream:true and store:false. Success requires text plus response.completed with completed status. Local limits are 30 seconds for the entire network phase, 256 KiB total stream data, and 32 KiB per event/line. These protect the client, not the provider's generation or charge. max_output_tokens is unsupported on this SIWC route and is omitted. Partial output and cancellation are not success.
+The fixed prompt asks for Hello, world! The request uses stream:true and store:false. Success requires text plus response.completed with completed status. Local limits are 30 seconds for the entire network phase, 4 MiB for the model catalog, 256 KiB total stream data, and 32 KiB per event/line. These protect the client, not the provider's generation or charge. max_output_tokens is unsupported on this SIWC route and is omitted. Partial output and cancellation are not success.
 
 ## Run after review and merge
 
@@ -73,3 +73,9 @@ To remove the temporary source worktree after the process exits, while keeping t
 ```
 
 Do not commit the screenshots, private profile, diagnostics or credentials. No live inference was performed while implementing this probe.
+
+## Catalog failures
+
+`catalog_too_large` means the bounded catalog read exceeded 4 MiB. `catalog_format_invalid` means invalid JSON/encoding or a top-level value without a `models` list. Both stop before inference. The private diagnostic records only `catalog_bytes_read` for this check, never catalog text, instruction fields or model entries. At the limit this count is 4 MiB + 1, a lower bound on the response size, not the total payload length. The stream's 256 KiB limit is unchanged.
+
+The owner's 3 December `catalog_invalid` result remains ambiguous. The pinned connector's embedded Codex catalog is 803,969 bytes for 12 models, making the old 256 KiB ceiling a plausible cause; it does not prove the shape or size of that live response. Keep the consumed profile and its reports. After review, use the fresh-profile command above rather than deleting an attempt marker. No account, billing or funding conclusion follows from this parser failure.

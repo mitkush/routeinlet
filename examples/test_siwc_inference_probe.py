@@ -40,6 +40,7 @@ class ProbeTests(unittest.TestCase):
         self.body = GOOD
         self.catalog = {'models': [{'slug': 'test-model', 'visibility': 'list'}]}
         self.status = 200
+        self.catalog_raw = None
 
     def write(self, name, text):
         path = self.root / name
@@ -56,7 +57,8 @@ class ProbeTests(unittest.TestCase):
                 self.token = token
             def request(self, method, path, body=None):
                 owner.calls.append((method, path, body))
-                response = Response(json.dumps(owner.catalog).encode() if method == 'GET' else owner.body)
+                catalog_bytes = owner.catalog_raw if owner.catalog_raw is not None else json.dumps(owner.catalog).encode()
+                response = Response(catalog_bytes if method == 'GET' else owner.body)
                 if method == 'POST':
                     response.status = owner.status
                 return response
@@ -69,7 +71,8 @@ class ProbeTests(unittest.TestCase):
         report, diag = self.run_probe()
         self.assertEqual(report['result'], 'passed')
         self.assertEqual(report['billing_attribution'], 'unverified')
-        self.assertEqual(diag, {'provider_request_id': 'req_test'})
+        self.assertEqual(diag, {'provider_request_id': 'req_test',
+                                'catalog_bytes_read': len(json.dumps(self.catalog).encode())})
         self.assertEqual([c[0] for c in self.calls], ['GET', 'POST'])
         self.assertEqual(set(self.calls[1][2]), {'model', 'input', 'store', 'stream'})
         self.assertEqual((self.root / 'auth/registration.credential').read_bytes(), before)
@@ -169,6 +172,44 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout)['reason'], 'funding_unverified')
         self.assertFalse((self.root / '.inference-attempted').exists())
         self.assertEqual((self.root / 'inference-report.json').stat().st_mode & 0o777, 0o600)
+
+    def test_large_valid_catalog(self):
+        self.catalog['models'][0]['base_instructions'] = 'x' * 804000
+        report, diagnostic = self.run_probe()
+        self.assertEqual(report['result'], 'passed')
+        self.assertGreater(diagnostic['catalog_bytes_read'], p.LIMIT)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_catalog_exact_limit(self):
+        raw = json.dumps(self.catalog).encode()
+        self.catalog_raw = raw + b' ' * (p.CATALOG_LIMIT - len(raw))
+        report, diagnostic = self.run_probe()
+        self.assertEqual(report['result'], 'passed')
+        self.assertEqual(diagnostic['catalog_bytes_read'], p.CATALOG_LIMIT)
+
+    def test_oversized_catalog_no_inference(self):
+        self.catalog_raw = b'x' * (p.CATALOG_LIMIT + 100)
+        report, diagnostic = self.run_probe()
+        self.assertEqual(report['reason'], 'catalog_too_large')
+        self.assertEqual(report['inference'], 'not_run')
+        self.assertEqual(diagnostic, {'catalog_bytes_read': p.CATALOG_LIMIT + 1})
+        self.assertEqual(len(self.calls), 1)
+
+    def test_invalid_catalog_formats_no_inference(self):
+        for raw in (b'not-json SECRET', b'\\xff', b'[]', b'{}',
+                    b'{"models": {}}', b'{"models": null}',
+                    b'[' * 2000 + b'0' + b']' * 2000):
+            with self.subTest(raw_length=len(raw)):
+                self.catalog_raw = raw
+                report, diagnostic = self.run_probe()
+                self.assertEqual(report['reason'], 'catalog_format_invalid')
+                self.assertEqual(report['inference'], 'not_run')
+                self.assertEqual(diagnostic, {'catalog_bytes_read': len(raw)})
+                self.assertNotIn('SECRET', json.dumps([report, diagnostic]))
+                self.assertEqual(len(self.calls), 1)
+                # Independent fake attempts, never production retry guidance.
+                (self.root / '.inference-attempted').unlink()
+                self.calls.clear()
 
 
 if __name__ == '__main__':
