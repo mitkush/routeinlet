@@ -1,0 +1,24 @@
+{
+  "login": {
+    "command": "routeinlet login NEW_PROFILE",
+    "saved_at": "2026-12-03T12:05:47Z",
+    "kind": "routeinlet_siwc_login",
+    "issued_client_id": true,
+    "host_id_urn_uuid": true,
+    "plan_scope_granted": true,
+    "email_stored": false,
+    "profile_modes": {"profile": "0700", "auth": "0700", "credential": "0600"},
+    "connector_build_used": false
+  },
+  "probe": {
+    "billing_attribution": "unverified",
+    "idle_timeout_seconds": 120,
+    "qualification_kind": "siwc_gateway_text",
+    "reason": "history_and_incremental_stream_passed",
+    "recorded_at": "2026-12-03T12:06:44.388964+00:00",
+    "refresh": "not_observed_by_probe",
+    "result": "passed",
+    "schema": 2,
+    "stage": "completed"
+  }
+}
