@@ -79,3 +79,14 @@ Do not commit the screenshots, private profile, diagnostics or credentials. No l
 `catalog_too_large` means the bounded catalog read exceeded 4 MiB. `catalog_format_invalid` means invalid JSON/encoding or a top-level value without a `models` list. Both stop before inference. The private diagnostic records only `catalog_bytes_read` for this check, never catalog text, instruction fields or model entries. At the limit this count is 4 MiB + 1, a lower bound on the response size, not the total payload length. The stream's 256 KiB limit is unchanged.
 
 The owner's 3 December `catalog_invalid` result remains ambiguous. The pinned connector's embedded Codex catalog is 803,969 bytes for 12 models, making the old 256 KiB ceiling a plausible cause; it does not prove the shape or size of that live response. Keep the consumed profile and its reports. After review, use the fresh-profile command above rather than deleting an attempt marker. No account, billing or funding conclusion follows from this parser failure.
+
+## Response format labels
+
+The owner's second 3 December run (a different personal account, credit use confirmed OFF) passed the catalog and model check. `POST /v1/responses` returned HTTP 200, then the probe stopped with `stream_content_type_invalid` before reading the body. The response's `Content-Type` was not recorded, so the cause is unknown. That run counts as `inference: attempted` and its profile is consumed.
+
+The public report now records two fixed labels after an HTTP 200 inference response:
+
+- `content_type`: the lowercased media type without parameters, `missing` when absent, or `unrecognized` when it is not a plain `type/subtype` token. Header text is never echoed otherwise.
+- `body_shape`: the first non-blank body line classified as `sse_fields` (`data:`, `event:`, `id:`, `retry:` or a `:` comment), `json_object`, `empty` or `other`. The line itself is never stored.
+
+An SSE-shaped body is parsed even under an unexpected label. Success still requires output text plus `response.completed` with `completed` status, within the same 30-second, 256 KiB and 32 KiB limits. Any other shape under a non-SSE label stops with `stream_content_type_invalid` and no retry.

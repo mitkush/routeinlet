@@ -12,8 +12,10 @@ import siwc_inference_probe as p
 
 class Response(io.BytesIO):
     status = 200
+    content_type = 'text/event-stream'
     def getheader(self, name, default=None):
-        return {'Content-Type': 'text/event-stream', 'x-request-id': 'req_test'}.get(name, default)
+        headers = {'Content-Type': self.content_type, 'x-request-id': 'req_test'}
+        return headers.get(name) if headers.get(name) is not None else default
 
 
 def events(*items):
@@ -41,6 +43,7 @@ class ProbeTests(unittest.TestCase):
         self.catalog = {'models': [{'slug': 'test-model', 'visibility': 'list'}]}
         self.status = 200
         self.catalog_raw = None
+        self.content_type = 'text/event-stream'
 
     def write(self, name, text):
         path = self.root / name
@@ -61,6 +64,7 @@ class ProbeTests(unittest.TestCase):
                 response = Response(catalog_bytes if method == 'GET' else owner.body)
                 if method == 'POST':
                     response.status = owner.status
+                    response.content_type = owner.content_type
                 return response
             def close(self):
                 pass
@@ -136,6 +140,55 @@ class ProbeTests(unittest.TestCase):
                              (events({'type': 'response.completed', 'response': {'status': 'completed'}}), 'completion_invalid')]:
             with self.subTest(reason=reason), self.assertRaisesRegex(p.Stop, reason):
                 p.stream(Response(body))
+
+    def fresh_attempt(self):
+        # Independent fake attempts, never production retry guidance.
+        (self.root / '.inference-attempted').unlink()
+        self.calls.clear()
+
+    def test_sse_body_accepted_under_any_label(self):
+        for header, label in [('text/event-stream; charset=utf-8', 'text/event-stream'),
+                              ('TEXT/EVENT-STREAM', 'text/event-stream'),
+                              (None, 'missing'),
+                              ('application/octet-stream', 'application/octet-stream'),
+                              ('application/json', 'application/json')]:
+            with self.subTest(header=header):
+                self.content_type = header
+                self.body = b'\n\nevent: response.output_text.delta\n' + GOOD
+                report, _ = self.run_probe()
+                self.assertEqual(report['result'], 'passed')
+                self.assertEqual((report['content_type'], report['body_shape']), (label, 'sse_fields'))
+                self.assertEqual([c[0] for c in self.calls], ['GET', 'POST'])
+                self.fresh_attempt()
+
+    def test_non_sse_body_rejected_with_fixed_labels(self):
+        for header, body, label, shape in [
+                ('application/json', b'{"token": "SECRET_TEST_TOKEN"}', 'application/json', 'json_object'),
+                ('application/json', b'{"x": "' + b'S' * (p.EVENT_LIMIT * 2) + b'"}', 'application/json', 'json_object'),
+                ('text/html', b'<html>SECRET_TEST_TOKEN', 'text/html', 'other'),
+                (None, b'', 'missing', 'empty'),
+                ('SECRET_TEST_TOKEN header text', b'{}', 'unrecognized', 'json_object')]:
+            with self.subTest(label=label, shape=shape):
+                self.content_type = header
+                self.body = body
+                report, diagnostic = self.run_probe()
+                self.assertEqual(report['reason'], 'stream_content_type_invalid')
+                self.assertEqual(report['inference'], 'attempted')
+                self.assertEqual((report['content_type'], report['body_shape']), (label, shape))
+                self.assertNotIn('SECRET', json.dumps([report, diagnostic]))
+                self.assertEqual(len(self.calls), 2)
+                self.fresh_attempt()
+
+    def test_unlabelled_sse_still_requires_completion(self):
+        self.content_type = 'application/octet-stream'
+        for body, reason in [(events({'type': 'response.output_text.delta', 'delta': 'Hi'}), 'stream_incomplete'),
+                             (events({'type': 'response.failed'}), 'response_failed')]:
+            with self.subTest(reason=reason):
+                self.body = body
+                report, _ = self.run_probe()
+                self.assertEqual(report['reason'], reason)
+                self.assertEqual(report['result'], 'failed')
+                self.fresh_attempt()
 
     def test_cancel_and_timeout_redacted(self):
         for error, reason in [(KeyboardInterrupt(), 'cancelled'), (TimeoutError('SECRET'), 'deadline_exceeded')]:
