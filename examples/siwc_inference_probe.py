@@ -14,6 +14,7 @@ import time
 HOST = 'api.openai.com'
 DEADLINE = 30
 LIMIT = 262144
+CATALOG_LIMIT = 4 * 1024 * 1024
 EVENT_LIMIT = 32768
 MARKER = '.routeinlet-standalone-siwc'
 CONFIRM = 'PERSONAL ACCOUNT: SAVED APP CREDIT USE IS OFF'
@@ -161,12 +162,17 @@ def run(root, model, confirm, factory=Transport):
         response = transport.request('GET', '/v1/models')
         if response.status != 200:
             raise Stop('catalog_http_error')
-        raw = response.read(LIMIT + 1)
-        if len(raw) > LIMIT:
-            raise Stop('catalog_invalid')
-        catalog = json.loads(raw)
+        raw = response.read(CATALOG_LIMIT + 1)
+        # Observed bytes, not necessarily the full response size: the read is bounded.
+        diagnostic['catalog_bytes_read'] = len(raw)
+        if len(raw) > CATALOG_LIMIT:
+            raise Stop('catalog_too_large')
+        try:
+            catalog = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            raise Stop('catalog_format_invalid') from None
         if not isinstance(catalog, dict) or not isinstance(catalog.get('models'), list):
-            raise Stop('catalog_invalid')
+            raise Stop('catalog_format_invalid')
         if not any(isinstance(m, dict) and m.get('slug') == model and m.get('visibility') == 'list' for m in catalog['models']):
             raise Stop('model_unavailable')
         expiry(data)
