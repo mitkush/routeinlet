@@ -3,8 +3,9 @@
 This opt-in runtime connects your app's streaming `POST /v1/chat/completions`
 to standalone SIWC. The existing connector route, connector pin and working
 Codex pilot are unchanged. Linux and macOS are supported for this pilot.
-Refresh, automatic reauthentication, fallback and production service operation
-are outside this PR. Offline tests are not evidence of a live gateway pass.
+The login refreshes automatically and several requests can run at once.
+Reauthorization, paid fallback and background service operation are not
+included. Offline tests are not evidence of a live gateway pass.
 
 ## Contract
 
@@ -20,10 +21,11 @@ checks the selected slug has visibility `list`, and caches that successful
 check for this session and credential. Failed checks are not cached. Every
 admitted request then performs at most one
 POST to `https://api.openai.com/v1/responses` with `store:false, stream:true`.
-It uses the same in-memory standalone access token for both calls. There are
+It uses the current standalone access token for both calls. There are
 no proxy settings, redirects, automatic retries or alternate credentials.
 The protected record is trusted as the output of the verified standalone
 qualification tool, not as arbitrary unverified OAuth input. Do not edit it.
+The gateway itself rewrites only its rotating token fields (see below).
 
 Text deltas become chat-completion chunks. A normal `stop` and `[DONE]` require
 text plus a complete `response.completed` frame with status `completed`.
@@ -72,26 +74,70 @@ uncertain account selection is unsupported. Keep the switch OFF for the entire
 session; stop the gateway before changing it. App percentage and automatic
 reload controls are not substitutes for the global app credit-use switch.
 
-The confirmation permits at most **three admitted attempts in 15 minutes**,
-serialized one at a time. Each attempt consumes a slot even if its catalog
-check, transport or inference fails. Invalid app requests do not consume slots.
-Restarting requires another interactive confirmation. This is an owner-run
-session budget, not a durable quota or a machine-verified billing control.
-At 15 minutes, the server stops accepting connections and new requests, then
-waits for the active answer to finish (or hit silence/size/cancellation limits).
-The foreground process stays alive during this drain; keep the saved credit
-switch OFF until it exits. Expiry during the catalog check prevents the
-inference POST; an inference already dispatched can finish.
-A busy request is rejected, not queued. No automatic retry is appropriate.
+The confirmation is asked once per start. The gateway then runs until Ctrl-C
+(or SIGTERM), which stops accepting requests and waits for active answers to
+finish. There is no session time limit or request count. Up to
+`ROUTEINLET_SIWC_MAX_CONCURRENT` requests (1–32, default 4) run at once; more
+are rejected immediately with 429 `siwc_concurrency_limit`, not queued. Invalid
+app requests are rejected before any upstream call. Restarting requires another
+confirmation. This is owner evidence, not a machine-verified billing control.
 
-Expiry is checked at startup, admission and again before inference, with a
-90-second admission margin. Since answer duration is unbounded, this margin
-is not a promise that the token remains valid for the entire stream; a provider
-rejection is surfaced without refreshing or retrying. Expired/expiring tokens fail closed. The token is never
-refreshed, rewritten or reread during this session. Obtain a new standalone
-sign-in in a new directory when necessary. `Gateway-Billing-Source: unknown`
-remains honest; `Gateway-Funding-Evidence` records only owner-confirmed control,
-not independently established request-level billing attribution.
+### Login refresh
+
+OpenAI access tokens last one hour; refresh tokens last 30 days and are replaced
+on every refresh ([Token reference](https://developers.openai.com/siwc/token-sharing-open-source/token-reference),
+[Refreshing tokens](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions#refreshing-tokens)).
+Before a request, and at startup, the gateway refreshes when less than five
+minutes remain, honoring any provider `earliest_refresh_at`. It sends
+`grant_type=refresh_token`, the issued client ID, the saved refresh token and
+`resource=https://api.openai.com/v1` to `https://auth.openai.com/api/accounts/oauth/token`,
+with no scope. An expired access token at startup is refreshed instead of failing.
+
+- Refreshes are serialized inside the process and across processes by a lock
+  file in the profile's `auth` directory. Before refreshing, the gateway rereads
+  the saved credential and adopts a rotation made by another process.
+- On success, the access token, replacement refresh token, expiry, scopes and
+  `earliest_refresh_at` are written together, atomically and `0600`. Identity,
+  issued client ID, host ID and the original ID token are kept unchanged; a
+  refreshed ID token is not treated as identity evidence. A rotation is saved
+  even if the plan scope disappeared, which then reports `scope_missing`.
+- `invalid_grant`, `invalid_refresh_token`, `token_expired`, `refresh_token_expired`,
+  `refresh_token_invalidated` and `refresh_token_reused` mean the login is
+  unusable: every request then returns 401 `siwc_signin_required`. Sign in
+  again with a new standalone profile. `invalid_client` returns `siwc_client_invalid`.
+- A marker file records a refresh in flight. If the outcome is unknown (a
+  connection lost after sending, or a malformed success), the marker stays and
+  the refresh token is **never replayed**, including after a restart, because a
+  replay can revoke the whole session. Requests continue while the current access
+  token is usable, then report `refresh_outcome_unknown`. Sign in again.
+- A refresh that never reached the server (DNS or connection failure) or got a
+  server error is retried on a later request; a still-usable token keeps working.
+- When OpenAI rejects an access token with 401, that request fails without a
+  retry and the next request refreshes first.
+
+### Plan usage errors
+
+Documented plan-usage codes become fixed gateway codes, before or inside the
+stream ([Errors and recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)).
+Provider messages and bodies are never forwarded.
+
+| OpenAI code | Gateway code | HTTP |
+| --- | --- | --- |
+| `subscription_sharing_usage_limit_exceeded` | `plan_usage_limit_reached` | 429 |
+| `subscription_sharing_user_not_eligible` | `plan_usage_not_eligible` | 403 |
+| `subscription_sharing_usage_unavailable`, `subscription_sharing_user_unavailable` | `plan_usage_temporarily_unavailable` | 503 |
+| `subscription_sharing_unsupported_capability` | `plan_route_unsupported_request` | 400 |
+| `subscription_sharing_route_not_supported` | `plan_route_not_supported` | 403 |
+| `subscription_sharing_invalid_user` | `siwc_login_rejected` | 401 |
+| `chatpass_v2_scope_not_authorized`, `chatpass_v2_invalid_authorization_context` | `siwc_permission_rejected` | 403 |
+
+A provider `Retry-After` given in whole seconds is passed through; dates are
+dropped. No reset time is inferred. Inside a stream, mapped codes arrive as an
+SSE error without `[DONE]`. Other failures keep `siwc_request_rejected` or
+`response_failed`.
+
+`Gateway-Billing-Source: unknown` remains honest; `Gateway-Funding-Evidence`
+records only owner-confirmed control, not request-level billing attribution.
 
 ## Owner-run verification
 

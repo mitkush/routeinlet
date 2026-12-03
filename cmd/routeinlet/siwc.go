@@ -11,11 +11,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -23,19 +25,30 @@ const siwcConfirmation = "PERSONAL ACCOUNT: SAVED APP CREDIT USE IS OFF"
 const siwcCatalogTimeout = 30 * time.Second
 const siwcDefaultIdleTimeout = 2 * time.Minute
 const siwcWriteTimeout = 30 * time.Second
-const siwcSessionDuration = 15 * time.Minute
+const siwcDefaultConcurrency = 4
 const siwcLimit = 256 * 1024
 const siwcEventLimit = 32 * 1024
 
 type siwcCredential struct {
-	Schema      int       `json:"schema"`
-	Kind        string    `json:"kind"`
-	Issuer      string    `json:"issuer"`
-	Subject     string    `json:"subject"`
-	ClientID    string    `json:"client_id"`
-	AccessToken string    `json:"access_token"`
-	Scopes      []string  `json:"scopes"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	Schema      int    `json:"schema"`
+	Kind        string `json:"kind"`
+	Issuer      string `json:"issuer"`
+	Subject     string `json:"subject"`
+	ClientID    string `json:"client_id"`
+	AccessToken string `json:"access_token"`
+	// RefreshToken rotates on every refresh; see siwc_refresh.go.
+	RefreshToken      string     `json:"refresh_token"`
+	Scopes            []string   `json:"scopes"`
+	ExpiresAt         time.Time  `json:"expires_at"`
+	EarliestRefreshAt *time.Time `json:"earliest_refresh_at"`
+}
+
+func (c siwcCredential) hasScopes() bool {
+	scopes := map[string]bool{}
+	for _, s := range c.Scopes {
+		scopes[s] = true
+	}
+	return scopes["resource.invoke"] && scopes["chatgpt.tokens.use.direct"]
 }
 
 func (c siwcCredential) usable(now time.Time) string {
@@ -80,31 +93,34 @@ func loadSIWC(profile string) (siwcCredential, error) {
 	if c.Schema != 1 || c.Kind != "routeinlet_standalone_siwc_qualification" || c.Issuer != "https://auth.openai.com" || !printable(c.Subject) || !printable(c.ClientID) || !printable(c.AccessToken) || c.ClientID == "dynamic_agent_client" {
 		return fail()
 	}
-	scopes := map[string]bool{}
-	for _, s := range c.Scopes {
-		scopes[s] = true
+	if c.RefreshToken != "" && !printable(c.RefreshToken) {
+		return fail()
 	}
-	if !scopes["resource.invoke"] || !scopes["chatgpt.tokens.use.direct"] {
+	if !c.hasScopes() {
 		return c, errors.New("scope_missing")
 	}
-	if code := c.usable(time.Now()); code != "" {
-		return c, errors.New(code)
-	}
+	// Expiry is not checked here: an expired access token can still be refreshed.
 	return c, nil
 }
 
-// A session is deliberately small and serialized. Every admitted attempt consumes
-// its slot, including catalog rejection, cancellation and uncertain transport.
-// Nothing writes or refreshes the credential; restart requires fresh confirmation.
+// A session serves concurrent requests with one owner-confirmed login. The
+// access token is refreshed near expiry (siwc_refresh.go); refreshes are
+// serialized. Requests beyond the concurrency limit are rejected, not queued.
 type siwcSession struct {
-	credential   siwcCredential
-	until        time.Time
 	mu           sync.Mutex
-	busy         bool
-	remaining    int
+	credential   siwcCredential
+	loginState   string // terminal code such as siwc_signin_required
+	forceRefresh bool   // set after the provider rejects the access token
+	catalogModel string
+	refreshMu    sync.Mutex
+	profile      string // "" disables refresh (offline tests)
 	client       *http.Client
 	idleTimeout  time.Duration
-	catalogModel string
+	slots        chan struct{}
+}
+
+func newSIWCSession(profile string, c siwcCredential, concurrency int, idle time.Duration) *siwcSession {
+	return &siwcSession{credential: c, profile: profile, client: newSIWCClient(), idleTimeout: idle, slots: make(chan struct{}, concurrency)}
 }
 
 func newSIWCClient() *http.Client {
@@ -115,24 +131,25 @@ func newSIWCClient() *http.Client {
 	}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-func (s *siwcSession) admit() string {
+func (s *siwcSession) admit() (func(), string) {
+	select {
+	case s.slots <- struct{}{}:
+		return func() { <-s.slots }, ""
+	default:
+		return nil, "siwc_concurrency_limit"
+	}
+}
+
+func (s *siwcSession) token() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !time.Now().Before(s.until) {
-		return "funding_confirmation_expired"
-	}
-	if code := s.credential.usable(time.Now()); code != "" {
-		return code
-	}
-	if s.busy {
-		return "siwc_request_in_progress"
-	}
-	if s.remaining <= 0 {
-		return "siwc_session_exhausted"
-	}
-	s.remaining--
-	s.busy = true
-	return ""
+	return s.credential.AccessToken
+}
+
+func (s *siwcSession) rejectToken() {
+	s.mu.Lock()
+	s.forceRefresh = true
+	s.mu.Unlock()
 }
 
 func (s *siwcSession) request(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
@@ -142,7 +159,7 @@ func (s *siwcSession) request(ctx context.Context, method, path string, body []b
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.credential.AccessToken)
+	req.Header.Set("Authorization", "Bearer "+s.token())
 	req.Header.Set("Accept-Encoding", "identity")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -170,6 +187,10 @@ func (s *siwcSession) catalog(ctx context.Context, model string) string {
 		return "catalog_transport_error"
 	}
 	defer res.Body.Close()
+	if res.StatusCode == 401 {
+		s.rejectToken()
+		return "siwc_login_rejected"
+	}
 	if res.StatusCode != 200 {
 		return "catalog_rejected"
 	}
@@ -224,28 +245,34 @@ func siwcPayload(body []byte) []byte {
 
 func (g gateway) serveSIWC(w http.ResponseWriter, r *http.Request, body []byte) {
 	s := g.siwc
-	if code := s.admit(); code != "" {
-		problem(w, 409, code, "")
+	release, code := s.admit()
+	if code != "" {
+		problem(w, siwcStatus(code), code, "")
 		return
 	}
-	defer func() { s.mu.Lock(); s.busy = false; s.mu.Unlock() }()
+	defer release()
 	w.Header().Set("Gateway-Funding-Evidence", "documented_credit_block_owner_confirmed")
 	// Billing-Source stays unknown: an owner assertion is not request attribution.
 	ctx := r.Context()
+	if code := s.ensureFresh(); code != "" {
+		problem(w, siwcStatus(code), code, "")
+		return
+	}
 	if code := s.catalog(ctx, g.model); code != "" {
-		problem(w, 502, code, "")
+		status := 502
+		if code == "siwc_login_rejected" {
+			status = 401
+		}
+		problem(w, status, code, "")
 		return
 	}
 	if ctx.Err() != nil {
 		problem(w, 499, "request_cancelled", "")
 		return
 	}
-	if code := s.credential.usable(time.Now()); code != "" {
-		problem(w, 409, code, "")
-		return
-	}
-	if !time.Now().Before(s.until) {
-		problem(w, 409, "funding_confirmation_expired", "")
+	// Re-check after the catalog: a token must not expire just before dispatch.
+	if code := s.ensureFresh(); code != "" {
+		problem(w, siwcStatus(code), code, "")
 		return
 	}
 	idle := s.idleTimeout
@@ -262,11 +289,13 @@ func (g gateway) serveSIWC(w http.ResponseWriter, r *http.Request, body []byte) 
 	defer res.Body.Close()
 	watch.touch()
 	if res.StatusCode != 200 {
-		status := res.StatusCode
-		if status < 400 || status > 599 {
-			status = 502
+		code, status := siwcUpstreamError(res)
+		if status == 401 {
+			// No retry of this request; the next one refreshes first.
+			s.rejectToken()
 		}
-		problem(w, status, "siwc_request_rejected", "")
+		siwcRetryAfter(w, res)
+		problem(w, status, code, "")
 		return
 	}
 	started, roleSent := false, false
@@ -294,7 +323,7 @@ func (g gateway) serveSIWC(w http.ResponseWriter, r *http.Request, body []byte) 
 		b, _ := json.Marshal(chunk)
 		return write(append(append([]byte("data: "), b...), '\n', '\n'))
 	}
-	code := translateSIWCProgress(&siwcIdleReader{reader: res.Body, watch: watch}, func(text string) error { return send(map[string]string{"content": text}, nil) }, func() error { return write([]byte(": upstream activity\n\n")) })
+	code = translateSIWCProgress(&siwcIdleReader{reader: res.Body, watch: watch}, func(text string) error { return send(map[string]string{"content": text}, nil) }, func() error { return write([]byte(": upstream activity\n\n")) })
 	// Once parsing ends, no watchdog is needed during final downstream writes.
 	code = watch.reason(code)
 	watch.stop()
@@ -340,6 +369,25 @@ func siwcLines(data []byte, atEOF bool) (int, []byte, error) {
 	return 0, nil, nil
 }
 
+// siwcStreamError maps a documented plan-usage code from an in-stream error
+// event (top-level code, error object or response.error) to a fixed code.
+func siwcStreamError(raws ...json.RawMessage) string {
+	for _, raw := range raws {
+		var code string
+		if json.Unmarshal(raw, &code) != nil {
+			var obj struct {
+				Code string `json:"code"`
+			}
+			_ = json.Unmarshal(raw, &obj)
+			code = obj.Code
+		}
+		if mapped, ok := siwcPlanCodes[code]; ok {
+			return mapped.code
+		}
+	}
+	return "response_failed"
+}
+
 func translateSIWC(reader io.Reader, emit func(string) error) string {
 	return translateSIWCProgress(reader, emit, func() error { return nil })
 }
@@ -381,10 +429,13 @@ func translateSIWCProgress(reader io.Reader, emit func(string) error, activity f
 		raw := []byte(strings.Join(data, "\n"))
 		data = nil
 		var e struct {
-			Type     string  `json:"type"`
-			Delta    *string `json:"delta"`
+			Type     string          `json:"type"`
+			Delta    *string         `json:"delta"`
+			Code     json.RawMessage `json:"code"`
+			Error    json.RawMessage `json:"error"`
 			Response struct {
-				Status string `json:"status"`
+				Status string          `json:"status"`
+				Error  json.RawMessage `json:"error"`
 			} `json:"response"`
 		}
 		dup, err := duplicateKey(raw)
@@ -393,7 +444,7 @@ func translateSIWCProgress(reader io.Reader, emit func(string) error, activity f
 		}
 		switch e.Type {
 		case "error", "response.failed":
-			return "response_failed"
+			return siwcStreamError(e.Code, e.Error, e.Response.Error)
 		case "response.refusal.delta", "response.refusal.done":
 			return "response_refused"
 		case "response.incomplete":
@@ -435,6 +486,10 @@ func startSIWC(profile string) error {
 	if err != nil {
 		return err
 	}
+	concurrency, err := siwcConcurrencySetting(os.Getenv("ROUTEINLET_SIWC_MAX_CONCURRENT"))
+	if err != nil {
+		return err
+	}
 	model, key := os.Getenv("ROUTEINLET_MODEL"), os.Getenv("ROUTEINLET_KEY")
 	if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$`).MatchString(model) || len(key) < 32 {
 		return errors.New("set ROUTEINLET_MODEL and ROUTEINLET_KEY (at least 32 characters)")
@@ -459,36 +514,37 @@ func startSIWC(profile string) error {
 		return errors.New("interactive_terminal_required")
 	}
 	defer tty.Close()
-	fmt.Fprintln(tty, "Reload Settings > Usage on the SAME personal ChatGPT account as this profile. Verify the saved app credit-use switch is OFF. Stop if account selection is uncertain or this is a workspace account.\nThis session permits at most THREE requests for 15 minutes, with no refresh, retries or fallback. Keep the switch OFF; stop this foreground server before changing it.\nType exactly: "+siwcConfirmation)
+	fmt.Fprintln(tty, "Reload Settings > Usage on the SAME personal ChatGPT account as this profile. Verify the saved app credit-use switch is OFF. Stop if account selection is uncertain or this is a workspace account.\nThe gateway then runs until you stop it, refreshing this login automatically. No retries or paid fallback. Keep the switch OFF; stop the gateway before changing it and confirm again on restart.\nType exactly: "+siwcConfirmation)
 	begun := time.Now()
 	line, err := bufio.NewReader(io.LimitReader(tty, 256)).ReadString('\n')
 	if err != nil || strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r") != siwcConfirmation || time.Since(begun) > 5*time.Minute {
 		return errors.New("funding_unverified")
 	}
-	if code := c.usable(time.Now()); code != "" {
+	s := newSIWCSession(profile, c, concurrency, idle)
+	// An expired access token is refreshed here instead of failing startup.
+	if code := s.ensureFresh(); code != "" {
 		return errors.New(code)
 	}
-	s := &siwcSession{credential: c, until: time.Now().Add(siwcSessionDuration), remaining: 3, client: newSIWCClient(), idleTimeout: idle}
 	g := gateway{model: model, key: key, siwc: s}
 	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second}
-	fmt.Fprintln(tty, "SIWC gateway on 127.0.0.1:8788; 3 requests / 15 minutes; billing attribution unknown. Ctrl-C stops it.")
-	err = serveSIWCSession(srv, listener, s.until)
+	fmt.Fprintf(tty, "SIWC gateway on 127.0.0.1:8788; up to %d requests at once; login refreshes automatically; billing attribution unknown. Ctrl-C stops it after active answers finish.\n", concurrency)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err = serveSIWCUntil(ctx, srv, listener)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
 }
 
-// Session expiry closes listeners and idle connections, but waits for active
-// handlers. Admission and pre-POST checks prevent new inference after expiry.
-func serveSIWCSession(srv *http.Server, listener net.Listener, until time.Time) error {
-	timer := time.NewTimer(time.Until(until))
-	defer timer.Stop()
+// serveSIWCUntil stops accepting new connections when ctx ends, then waits for
+// active answers to finish before returning.
+func serveSIWCUntil(ctx context.Context, srv *http.Server, listener net.Listener) error {
 	stop, drained := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(drained)
 		select {
-		case <-timer.C:
+		case <-ctx.Done():
 			_ = srv.Shutdown(context.Background())
 		case <-stop:
 		}
@@ -497,6 +553,17 @@ func serveSIWCSession(srv *http.Server, listener net.Listener, until time.Time) 
 	close(stop)
 	<-drained // Serve returns before Shutdown has finished draining.
 	return err
+}
+
+func siwcConcurrencySetting(raw string) (int, error) {
+	if raw == "" {
+		return siwcDefaultConcurrency, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > 32 {
+		return 0, errors.New("ROUTEINLET_SIWC_MAX_CONCURRENT must be 1..32")
+	}
+	return n, nil
 }
 
 func siwcIdleSetting(raw string) (time.Duration, error) {

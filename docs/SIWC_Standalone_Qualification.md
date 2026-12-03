@@ -25,7 +25,8 @@ issued client ID, host ID, tokens, scopes, and expiry. It has an explicit
 qualification kind, no Codex type/account binding, and no `.json` extension for
 connector credential discovery. Do not rename/import it into a connector. The opt-in
 [SIWC gateway text pilot](SIWC_Gateway_Pilot.md) is the only gateway integration
-for this record; it requires its own bounded owner confirmation.
+for this record; it requires its own owner confirmation and rewrites only the
+rotating token fields when it refreshes the login.
 
 Directories are private (0700), files private (0600). A complete credential is
 published atomically without replacing an existing target. The implementation
