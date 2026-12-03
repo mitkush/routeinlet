@@ -174,3 +174,7 @@ git -C "$HOME/routeinlet" worktree remove --force "$RUN_ROOT/source"
 Set RUN_ROOT to the recorded test folder in your current shell first. Retain
 only reports you need; the profile and gateway.key are secrets, never commit
 or share them. Never remove the working `routeinlet-chatgpt-pilot` directory.
+
+## Recorded outcome
+
+The owner ran gateway commit `e4b363e` locally on 3 December 2026 with a fresh standalone sign-in on a personal account, credit use confirmed OFF, and the default 120-second silence timeout. The existing probe passed through `start-siwc`: exact-format first turn, second-turn recall from history, and incremental long output. The [redacted report](pilot-results/2026-12-03-siwc-gateway.json) records `result: passed` and `stage: completed`, with `billing_attribution: unverified` and `refresh: not_run`. This is one owner-run session, not long-lived operation, refresh behavior or request-level billing attribution.
