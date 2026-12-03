@@ -90,7 +90,7 @@ func loadSIWC(profile string) (siwcCredential, error) {
 		}
 		return true
 	}
-	if c.Schema != 1 || c.Kind != "routeinlet_standalone_siwc_qualification" || c.Issuer != "https://auth.openai.com" || !printable(c.Subject) || !printable(c.ClientID) || !printable(c.AccessToken) || c.ClientID == "dynamic_agent_client" {
+	if c.Schema != 1 || c.Kind != "routeinlet_standalone_siwc_qualification" && c.Kind != siwcLoginKind || c.Issuer != "https://auth.openai.com" || !printable(c.Subject) || !printable(c.ClientID) || !printable(c.AccessToken) || c.ClientID == "dynamic_agent_client" {
 		return fail()
 	}
 	if c.RefreshToken != "" && !printable(c.RefreshToken) {

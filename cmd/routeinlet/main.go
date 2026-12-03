@@ -259,6 +259,12 @@ func localEndpoint(raw string) (string, error) {
 	return strings.TrimSuffix(u.String(), "/"), nil
 }
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "login" {
+		if err := runSIWCLogin(os.Args[2]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "start-siwc" {
 		if err := startSIWC(os.Args[2]); err != nil {
 			log.Fatal(err)
@@ -280,7 +286,7 @@ func main() {
 		return
 	}
 	if len(os.Args) != 2 || os.Args[1] != "start" {
-		fmt.Fprintln(os.Stderr, "usage: routeinlet start-siwc PROFILE | routeinlet start | routeinlet init-chatgpt-pilot NEW_DIRECTORY | routeinlet check-chatgpt-pilot")
+		fmt.Fprintln(os.Stderr, "usage: routeinlet login NEW_PROFILE | routeinlet start-siwc PROFILE | routeinlet start | routeinlet init-chatgpt-pilot NEW_DIRECTORY | routeinlet check-chatgpt-pilot")
 		os.Exit(2)
 	}
 	origin := os.Getenv("ROUTEINLET_CONNECTOR")

@@ -63,6 +63,42 @@ Contract references checked 3 December 2026:
 - [Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
 - [Personal-plan app credit controls](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites)
 
+## Sign in with `routeinlet login`
+
+`routeinlet login NEW_PROFILE` signs in without building the patched connector.
+It follows OpenAI's [Registration and sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+for open-source tools:
+
+1. Creates a new private profile (`0700`); an existing directory is refused and
+   never modified. Generates a host ID, a fresh `state`, `nonce` and PKCE verifier.
+2. Listens on `127.0.0.1:1455` (refusing a port already in use, including a
+   wildcard listener) and prints the authorization URL with
+   `client_id=dynamic_agent_client`, `agent_name_hint=RouteInlet`,
+   `ext_agent_host_id`, the identity and plan scopes, `resource`, `state`,
+   `nonce` and an S256 challenge.
+3. Accepts only a callback with the matching `state` (others get 400 and are
+   ignored). `error` stops the attempt; a missing or placeholder client ID is
+   rejected.
+4. Exchanges the code with the issued client ID, `code_verifier`, the same
+   `redirect_uri` and `resource`. No client secret.
+5. Verifies the ID token with the standard library: RS256 signature against
+   `https://auth.openai.com/.well-known/jwks.json` (no redirects, 2048-bit
+   minimum), issuer, audience equal to the issued client ID, `azp`, expiry,
+   issued-at and not-before within 5 seconds, subject, nonce and `at_hash`.
+   Then requires the `chatgpt.tokens.use.direct` and `resource.invoke` scopes.
+6. Saves the record atomically and `0600` in the format `start-siwc` reads:
+   identity, issued client ID, host ID, ID token, tokens, scopes and expiry.
+   Email is not stored.
+
+Any failure (including cancellation or the 5-minute timeout) removes the new
+profile and reports one fixed code: `new_profile_directory_required`,
+`callback_port_unavailable`, `signin_cancelled_or_timed_out`,
+`consent_not_completed`, `issued_registration_missing`, `token_exchange_failed`,
+`id_token_invalid`, `plan_usage_not_granted` or `credential_save_failed`.
+Reauthorizing an existing registration is not included: sign in to a new
+profile instead. Each new sign-in can create a registration you may later
+disconnect in ChatGPT settings.
+
 ## Owner confirmation and expiry
 
 `start-siwc PROFILE` reads only the private standalone profile and binds
@@ -142,9 +178,9 @@ records only owner-confirmed control, not request-level billing attribution.
 ## Owner-run verification
 
 Review and merge first. Leave the existing pilot running if desired: it uses
-8787, while this pilot uses 8788. Do not use an old consumed inference profile.
-In terminal 1, paste this block. It builds before signing in and creates a new
-isolated profile. Browser sign-in remains entirely on your Mac.
+8787, while this pilot uses 8788. In terminal 1, paste this block. It builds,
+signs in with `routeinlet login` into a new isolated profile (no connector build)
+and starts the gateway. Browser sign-in remains entirely on your Mac.
 
 ```sh
 (
@@ -157,13 +193,7 @@ isolated profile. Browser sign-in remains entirely on your Mac.
   git worktree add --detach "$RUN_ROOT/source" FETCH_HEAD
   cd "$RUN_ROOT/source"
   go build -buildvcs=false -o routeinlet ./cmd/routeinlet
-  sh scripts/prepare-siwc-connector.sh "$RUN_ROOT/connector"
-  (
-    cd "$RUN_ROOT/connector"
-    go build -buildvcs=false -o siwc-standalone-qualify ./cmd/siwc-standalone-qualify
-  )
-  "$RUN_ROOT/connector/siwc-standalone-qualify" -profile "$RUN_ROOT/profile" -init
-  "$RUN_ROOT/connector/siwc-standalone-qualify" -profile "$RUN_ROOT/profile" -signin
+  ./routeinlet login "$RUN_ROOT/profile"
   openssl rand -hex 32 > "$RUN_ROOT/gateway.key"
   export ROUTEINLET_KEY="$(cat "$RUN_ROOT/gateway.key")"
   export ROUTEINLET_MODEL=gpt-6.1-sol
