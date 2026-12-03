@@ -119,4 +119,4 @@ under the test folder. There is no duplicated Codex credential to remove.
 
 ## Recorded outcome and next milestone
 
-The [2 December standalone report](pilot-results/2026-12-02-standalone-siwc.json) passed. The [inference funding decision](SIWC_Inference_Decision.md) records why live inference remains blocked and the evidence required before building an enabled probe.
+The [2 December standalone report](pilot-results/2026-12-02-standalone-siwc.json) passed. The [inference funding decision](SIWC_Inference_Decision.md) records the documented credit-use control and the fresh owner check required by the [isolated inference probe](SIWC_Inference_Probe.md).
