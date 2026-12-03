@@ -132,7 +132,7 @@ def turn(messages, measure_stream=False, timeout=130):
                         arrivals.append(time.monotonic())
                 if reason == "stop":
                     finished = True
-    raise ValueError("stream closed before [DONE]")
+    raise ProbeFailure("stream_closed_before_done")
 
 
 def main(on_stage=None, timeout=130):

@@ -5,9 +5,13 @@ import datetime as dt
 import io
 import json
 import os
+import socket
 import urllib.error
 
 import probe
+
+# socket.timeout only became an alias of TimeoutError in Python 3.10.
+TIMEOUTS = (TimeoutError, socket.timeout)
 
 
 def main():
@@ -45,11 +49,11 @@ def main():
     except probe.ProbeFailure as exc:
         allowed = {'answer_format_failed', 'history_check_failed',
                    'long_output_too_short', 'incremental_delivery_inconclusive',
-                   'idle_setting_invalid'}
+                   'idle_setting_invalid', 'stream_closed_before_done'}
         report['reason'] = str(exc) if str(exc) in allowed else 'gateway_probe_failed'
     except urllib.error.URLError as exc:
-        report['reason'] = 'client_timeout' if isinstance(exc.reason, TimeoutError) else 'client_transport_error'
-    except TimeoutError:
+        report['reason'] = 'client_timeout' if isinstance(exc.reason, TIMEOUTS) else 'client_transport_error'
+    except TIMEOUTS:
         report['reason'] = 'client_timeout'
     except KeyboardInterrupt:
         report['reason'] = 'cancelled'

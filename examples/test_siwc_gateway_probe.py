@@ -3,9 +3,11 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
 
 import siwc_gateway_probe as gateway_probe
 
@@ -56,3 +58,26 @@ class GatewayReportTest(unittest.TestCase):
                     self.assertEqual(result['gateway_error'], expected)
                     self.assertNotIn('secret_account_identifier', report.read_text())
                     self.assertEqual(calls[-1], failure_stage)
+
+    def test_client_timeout_and_closed_stream_labels(self):
+        cases = [(socket.timeout('secret'), 'client_timeout'),
+                 (TimeoutError('secret'), 'client_timeout'),
+                 (urllib.error.URLError(socket.timeout('secret')), 'client_timeout'),
+                 (urllib.error.URLError(ConnectionRefusedError('secret')), 'client_transport_error'),
+                 (gateway_probe.probe.ProbeFailure('stream_closed_before_done'), 'stream_closed_before_done')]
+        for error, reason in cases:
+            with self.subTest(error=type(error).__name__, reason=reason), tempfile.TemporaryDirectory() as root:
+                report = Path(root) / 'report.json'
+
+                def run(on_stage=None, timeout=None):
+                    on_stage('long_output')
+                    raise error
+
+                with mock.patch('sys.argv', ['probe', '--report', str(report)]), \
+                     mock.patch.object(gateway_probe.probe, 'main', side_effect=run), \
+                     mock.patch.dict(os.environ, {}, clear=True), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(gateway_probe.main(), 1)
+                result = json.loads(report.read_text())
+                self.assertEqual((result['stage'], result['reason']), ('long_output', reason))
+                self.assertNotIn('secret', report.read_text())
