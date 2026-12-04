@@ -1,0 +1,21 @@
+{
+  "account_state": "personal plan, five-hour limit exhausted, app credit use confirmed OFF",
+  "gateway": "PR #16 branch before the activity hold",
+  "observed": {
+    "http_status": 200,
+    "activity_comments_before_error": 3,
+    "stream_error_code": "plan_usage_limit_reached",
+    "done_marker": false,
+    "answer_text": false,
+    "billing_attribution": "unverified"
+  },
+  "after_fix": {
+    "gateway_commit": "06edc67",
+    "http_status": 429,
+    "content_type": "application/json",
+    "error_code": "plan_usage_limit_reached",
+    "activity_comments_before_error": 0,
+    "answer_text": false,
+    "recorded_at": "2026-12-03T12:23:24Z"
+  }
+}

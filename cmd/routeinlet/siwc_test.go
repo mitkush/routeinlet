@@ -336,6 +336,7 @@ func TestSIWCIdleProgressAndStalls(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s := siwcFixture()
 			s.idleTimeout = 200 * time.Millisecond
+			s.activityHold = time.Millisecond // forward activity almost at once
 			cancelled := make(chan struct{})
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "GET" {

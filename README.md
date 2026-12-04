@@ -47,7 +47,16 @@ python3 -m unittest discover -s examples -p 'test_*.py' -v
 
 ## Opt-in SIWC gateway pilot
 
-The [SIWC gateway text pilot](docs/SIWC_Gateway_Pilot.md) adds a separate
-`start-siwc PROFILE` command on port 8788. It translates streaming text/history
-to Responses with a private standalone login and a bounded owner-confirmed
-session. Refresh and request-level billing attribution remain unverified.
+The [SIWC gateway text pilot](docs/SIWC_Gateway_Pilot.md) uses your ChatGPT
+plan through OpenAI's Sign in with ChatGPT, with no connector build:
+
+```sh
+go build -o routeinlet ./cmd/routeinlet
+./routeinlet login ~/routeinlet-siwc        # browser sign-in, once
+export ROUTEINLET_KEY="$(openssl rand -hex 32)" ROUTEINLET_MODEL=gpt-6.1-sol
+./routeinlet start-siwc ~/routeinlet-siwc   # port 8788, refreshes the login
+```
+
+Point your app's backend at `http://127.0.0.1:8788/v1` with `ROUTEINLET_KEY`
+as its API key. Streaming text chat is supported; request-level billing
+attribution remains unverified.
