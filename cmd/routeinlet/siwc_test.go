@@ -24,7 +24,7 @@ func siwcReply(code int, body string) *http.Response {
 	return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
 }
 func siwcFixture() *siwcSession {
-	return &siwcSession{credential: siwcCredential{AccessToken: "test-secret", ExpiresAt: time.Now().Add(time.Hour)}, until: time.Now().Add(15 * time.Minute), remaining: 3}
+	return &siwcSession{credential: siwcCredential{AccessToken: "test-secret", ExpiresAt: time.Now().Add(time.Hour)}, slots: make(chan struct{}, siwcDefaultConcurrency)}
 }
 
 const siwcText = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n"
@@ -129,29 +129,31 @@ func TestSIWCCRFraming(t *testing.T) {
 }
 
 func TestSIWCAdmissionAndCatalog(t *testing.T) {
-	for _, reason := range []string{"funding_confirmation_expired", "access_token_expired", "access_token_expiring", "siwc_request_in_progress", "siwc_session_exhausted"} {
-		t.Run(reason, func(t *testing.T) {
-			s := siwcFixture()
-			switch reason {
-			case "funding_confirmation_expired":
-				s.until = time.Now()
-			case "access_token_expired":
-				s.credential.ExpiresAt = time.Now()
-			case "access_token_expiring":
-				s.credential.ExpiresAt = time.Now().Add(time.Minute)
-			case "siwc_request_in_progress":
-				s.busy = true
-			case "siwc_session_exhausted":
-				s.remaining = 0
-			}
-			if got := s.admit(); got != reason {
-				t.Fatal(got)
-			}
-		})
+	// Without a profile there is no refresh: expiry is reported as before.
+	for reason, expires := range map[string]time.Duration{"access_token_expired": 0, "access_token_expiring": time.Minute} {
+		s := siwcFixture()
+		s.credential.ExpiresAt = time.Now().Add(expires)
+		if got := s.ensureFresh(); got != reason {
+			t.Fatal(got)
+		}
 	}
 	s := siwcFixture()
-	if s.admit() != "" || s.admit() != "siwc_request_in_progress" || s.remaining != 2 {
-		t.Fatal("admission race guard")
+	var releases []func()
+	for i := 0; i < siwcDefaultConcurrency; i++ {
+		release, code := s.admit()
+		if code != "" {
+			t.Fatal(code)
+		}
+		releases = append(releases, release)
+	}
+	if _, code := s.admit(); code != "siwc_concurrency_limit" {
+		t.Fatal("concurrency limit not enforced")
+	}
+	for _, release := range releases {
+		release()
+	}
+	if _, code := s.admit(); code != "" {
+		t.Fatal("slots not released")
 	}
 	for _, tc := range []struct{ body, code string }{{`{}`, "catalog_format_invalid"}, {`{"models":[]}`, "model_unavailable"}, {`{"models":[{"slug":"test-model","visibility":"hidden"}]}`, "model_unavailable"}, {strings.Repeat("x", 4*1024*1024+1), "catalog_too_large"}, {`{"models":[{"slug":"test-model","visibility":"list","instructions":"` + strings.Repeat("x", 800000) + `"}]}`, ""}} {
 		s := siwcFixture()
@@ -173,8 +175,8 @@ func TestSIWCRejectsBeforeNetwork(t *testing.T) {
 			t.Fatal(w.Code)
 		}
 	}
-	if s.remaining != 3 {
-		t.Fatal("invalid requests consumed slots")
+	if len(s.slots) != 0 {
+		t.Fatal("invalid requests held slots")
 	}
 }
 
@@ -220,10 +222,7 @@ func TestSIWCCancellationAndNoRetry(t *testing.T) {
 	cancel()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		s.mu.Lock()
-		busy := s.busy
-		s.mu.Unlock()
-		if !busy {
+		if len(s.slots) == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -266,7 +265,7 @@ func TestSIWCPrivateProfile(t *testing.T) {
 }
 
 func TestSIWCNoInferenceAfterCatalogFailureOrExpiry(t *testing.T) {
-	for _, mode := range []string{"missing_model", "expiry", "session"} {
+	for _, mode := range []string{"missing_model", "expiry"} {
 		t.Run(mode, func(t *testing.T) {
 			s := siwcFixture()
 			calls := 0
@@ -279,22 +278,22 @@ func TestSIWCNoInferenceAfterCatalogFailureOrExpiry(t *testing.T) {
 				case "missing_model":
 					return siwcReply(200, `{"models":[]}`), nil
 				case "expiry":
+					s.mu.Lock()
 					s.credential.ExpiresAt = time.Now()
-				case "session":
-					s.until = time.Now()
+					s.mu.Unlock()
 				}
 				return siwcReply(200, `{"models":[{"slug":"test-model","visibility":"list"}]}`), nil
 			})}
 			w := httptest.NewRecorder()
 			gateway{key: "local-key", model: "test-model", siwc: s}.ServeHTTP(w, siwcRequest(siwcBody))
-			if calls != 1 || w.Code == 200 || s.remaining != 2 || s.busy {
+			if calls != 1 || w.Code == 200 || len(s.slots) != 0 {
 				t.Fatal("bad failed-attempt accounting")
 			}
 		})
 	}
 }
 
-func TestSIWCThreeAttemptsAndRejections(t *testing.T) {
+func TestSIWCNoSessionCapAndRejections(t *testing.T) {
 	s := siwcFixture()
 	gets, posts := 0, 0
 	s.client = &http.Client{Transport: siwcRoundTrip(func(r *http.Request) (*http.Response, error) {
@@ -305,17 +304,18 @@ func TestSIWCThreeAttemptsAndRejections(t *testing.T) {
 		posts++
 		return siwcReply(429, `{"error":"private-provider-details"}`), nil
 	})}
-	for i := 0; i < 4; i++ {
+	// The old three-request session cap is gone; every request is dispatched once.
+	for i := 0; i < 6; i++ {
 		w := httptest.NewRecorder()
 		gateway{key: "local-key", model: "test-model", siwc: s}.ServeHTTP(w, siwcRequest(siwcBody))
 		if strings.Contains(w.Body.String(), "private-provider-details") {
 			t.Fatal("leaked body")
 		}
-		if i < 3 && w.Code != 429 || i == 3 && w.Code != 409 {
-			t.Fatal(w.Code)
+		if w.Code != 429 || !strings.Contains(w.Body.String(), "siwc_request_rejected") {
+			t.Fatal(w.Code, w.Body.String())
 		}
 	}
-	if gets != 1 || posts != 3 {
+	if gets != 1 || posts != 6 {
 		t.Fatalf("unexpected dispatch counts %d %d", gets, posts)
 	}
 }
@@ -393,7 +393,7 @@ func TestSIWCIdleProgressAndStalls(t *testing.T) {
 	}
 }
 
-func TestSIWCSessionDrainsActiveRequest(t *testing.T) {
+func TestSIWCShutdownDrainsActiveRequest(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -404,7 +404,8 @@ func TestSIWCSessionDrainsActiveRequest(t *testing.T) {
 		<-release
 		io.WriteString(w, "completed")
 	})}
-	go func() { finished <- serveSIWCSession(srv, listener, time.Now().Add(150*time.Millisecond)) }()
+	ctx, stop := context.WithCancel(context.Background())
+	go func() { finished <- serveSIWCUntil(ctx, srv, listener) }()
 	answer := make(chan string, 1)
 	go func() {
 		res, err := http.Get("http://" + listener.Addr().String())
@@ -417,6 +418,7 @@ func TestSIWCSessionDrainsActiveRequest(t *testing.T) {
 		answer <- string(b)
 	}()
 	<-started
+	stop() // as on Ctrl-C
 	// Wait for listener closure, not an assumed scheduler timing.
 	deadline := time.Now().Add(2 * time.Second)
 	for {

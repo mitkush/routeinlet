@@ -1,0 +1,22 @@
+{
+  "gateway_commit": "refresh-concurrency branch (PR #15)",
+  "probe": {
+    "billing_attribution": "unverified",
+    "idle_timeout_seconds": 120,
+    "qualification_kind": "siwc_gateway_text",
+    "reason": "history_and_incremental_stream_passed",
+    "recorded_at": "2026-12-03T11:54:53.595727+00:00",
+    "result": "passed",
+    "schema": 2,
+    "stage": "completed"
+  },
+  "refresh_observation": {
+    "original_signin_saved_at": "2026-12-03T10:23:11Z",
+    "refreshed_at": "2026-12-03T11:54:37Z",
+    "access_token_was_expired_at_start": true,
+    "new_access_token_lifetime_minutes_approx": 60,
+    "earliest_refresh_at_returned": true,
+    "credential_mode_after_rewrite": "0600",
+    "in_flight_marker_left": false
+  }
+}
