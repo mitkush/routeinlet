@@ -107,7 +107,9 @@ with no scope. An expired access token at startup is refreshed instead of failin
   `invalid_client` returns `siwc_client_invalid`. This state is saved as
   `auth/.signin-required`, so requests waiting for the refresh lock, other
   processes and restarts never send the dead token again; `start-siwc` refuses
-  to start on such a profile. Sign in again into a new profile.
+  to start on such a profile. Every request checks this file first, so a
+  gateway already running on the same profile stops using the token set at
+  once, even if its access token has not expired. Sign in again into a new profile.
 - A marker file records a refresh in flight. If the outcome is unknown, the
   marker stays and the refresh token is **never replayed**, including after a
   restart, because a replay can revoke the whole session. Unknown means: a

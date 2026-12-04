@@ -74,6 +74,16 @@ func (s *siwcSession) ensureFresh() string {
 	if state != "" {
 		return state
 	}
+	// Another process may have confirmed the login is unusable; stop using the
+	// token set at once, even while this process's access token looks fresh.
+	if s.profile != "" {
+		if saved := s.savedLoginState(); saved != "" {
+			s.mu.Lock()
+			s.loginState = saved
+			s.mu.Unlock()
+			return saved
+		}
+	}
 	if !needsRefresh(c, time.Now(), force) {
 		return ""
 	}

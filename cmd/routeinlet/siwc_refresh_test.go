@@ -453,3 +453,31 @@ func TestSIWCConcurrencySetting(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+// Review finding: a running process with a fresh access token kept serving
+// after another process saved the terminal state.
+func TestSIWCRunningProcessStopsOnSavedTerminalState(t *testing.T) {
+	b, _ := siwcProfile(t, 0)
+	b.client = &http.Client{Transport: siwcRoundTrip(func(*http.Request) (*http.Response, error) {
+		return siwcReply(400, `{"error":"refresh_token_reused"}`), nil
+	})}
+	c, _ := loadSIWC(b.profile)
+	c.ExpiresAt = time.Now().Add(time.Hour)
+	a := newSIWCSession(b.profile, c, 2, time.Minute)
+	a.catalogModel = "test-model"
+	a.client = &http.Client{Transport: siwcRoundTrip(func(*http.Request) (*http.Response, error) {
+		t.Fatal("request sent with a token set another process found unusable")
+		return nil, nil
+	})}
+	if code := a.ensureFresh(); code != "" {
+		t.Fatal("fresh token rejected before any terminal state:", code)
+	}
+	if code := b.ensureFresh(); code != "siwc_signin_required" {
+		t.Fatal(code)
+	}
+	w := httptest.NewRecorder()
+	gateway{key: "local-key", model: "test-model", siwc: a}.ServeHTTP(w, siwcRequest(siwcBody))
+	if w.Code != 401 || !strings.Contains(w.Body.String(), "siwc_signin_required") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
