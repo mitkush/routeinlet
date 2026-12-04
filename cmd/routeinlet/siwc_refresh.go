@@ -33,14 +33,35 @@ func (s *siwcSession) markerPath() string {
 	return filepath.Join(s.profile, "auth", ".refresh-in-flight")
 }
 
+// signinPath records a terminal refresh failure so other requests, other
+// processes and restarts stop using the login until a new sign-in.
+func (s *siwcSession) signinPath() string {
+	return filepath.Join(s.profile, "auth", ".signin-required")
+}
+
+// savedLoginState returns a terminal state recorded by any process.
+func (s *siwcSession) savedLoginState() string {
+	b, err := readSIWCFile(s.signinPath())
+	if err != nil {
+		return ""
+	}
+	switch code := strings.TrimSpace(string(b)); code {
+	case "siwc_signin_required", "siwc_client_invalid":
+		return code
+	}
+	return "siwc_signin_required"
+}
+
+func tooEarly(c siwcCredential, now time.Time) bool {
+	return c.EarliestRefreshAt != nil && now.Before(*c.EarliestRefreshAt)
+}
+
 func needsRefresh(c siwcCredential, now time.Time, force bool) bool {
 	if force || c.usable(now) != "" {
-		return true
+		return true // refresh() reports refresh_too_early instead of sending early
 	}
-	if c.EarliestRefreshAt != nil && now.Before(*c.EarliestRefreshAt) {
-		return false
-	}
-	return !now.Add(siwcRefreshWindow).Before(c.ExpiresAt)
+	// Proactive refresh within the window quietly waits for earliest_refresh_at.
+	return !tooEarly(c, now) && !now.Add(siwcRefreshWindow).Before(c.ExpiresAt)
 }
 
 // ensureFresh returns "" when the current access token may be used. It
@@ -61,10 +82,14 @@ func (s *siwcSession) ensureFresh() string {
 		code = s.refresh()
 	}
 	s.mu.Lock()
-	state, c = s.loginState, s.credential
+	state, c, force = s.loginState, s.credential, s.forceRefresh
 	s.mu.Unlock()
 	if state != "" {
 		return state
+	}
+	// A token the provider rejected is not usable even before its expiry.
+	if force && code != "" {
+		return code
 	}
 	if usable := c.usable(time.Now()); usable != "" {
 		if code != "" {
@@ -83,6 +108,20 @@ func (s *siwcSession) refresh() string {
 		return "refresh_lock_failed"
 	}
 	defer unlock()
+	// Callers that waited for the lock must respect a terminal answer that
+	// arrived meanwhile, in this process or another one.
+	s.mu.Lock()
+	state := s.loginState
+	s.mu.Unlock()
+	if state == "" {
+		state = s.savedLoginState()
+	}
+	if state != "" {
+		s.mu.Lock()
+		s.loginState = state
+		s.mu.Unlock()
+		return state
+	}
 	// Another RouteInlet process may have rotated the tokens already.
 	disk, err := loadSIWC(s.profile)
 	if err != nil {
@@ -99,6 +138,10 @@ func (s *siwcSession) refresh() string {
 	}
 	if c.RefreshToken == "" {
 		return "refresh_token_missing"
+	}
+	// The provider set a boundary; sending earlier is never attempted.
+	if tooEarly(c, time.Now()) {
+		return "refresh_too_early"
 	}
 	// A marker left by a crash or an unknown outcome means the saved refresh
 	// token may already be spent. Replaying it can revoke the whole session.
@@ -124,21 +167,28 @@ func (s *siwcSession) refresh() string {
 		}
 		s.mu.Unlock()
 		return code
-	case "presend", "definitive":
+	case "presend":
 		_ = removeSIWCMarker(s.markerPath())
-		if code == "siwc_signin_required" || code == "siwc_client_invalid" {
-			s.mu.Lock()
-			s.loginState = code
-			s.mu.Unlock()
+		return code
+	case "terminal":
+		// Record the dead login before clearing the marker, so no process or
+		// restart sends this refresh token again.
+		if writeSIWCFileAtomic(s.signinPath(), []byte(code+"\n")) == nil {
+			_ = removeSIWCMarker(s.markerPath())
 		}
+		s.mu.Lock()
+		s.loginState = code
+		s.mu.Unlock()
 		return code
 	default: // unknown: the server may have rotated; never replay
 		return code
 	}
 }
 
-// exchange sends one refresh request. Outcomes: rotated, definitive (server
-// answered without rotating), presend (nothing reached the server) or unknown.
+// exchange sends one refresh request. Outcomes: rotated, terminal (the
+// provider says the login is unusable), presend (nothing reached the server)
+// or unknown. Any other answer, including a 5xx that may arrive after the
+// server rotated the token, is unknown: the token must never be sent again.
 func (s *siwcSession) exchange(c siwcCredential) (siwcCredential, string, string) {
 	// A cancelled app request must not abort a refresh halfway.
 	ctx, cancel := context.WithTimeout(context.Background(), siwcRefreshTimeout)
@@ -164,18 +214,16 @@ func (s *siwcSession) exchange(c siwcCredential) (siwcCredential, string, string
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, 64*1024+1))
 	if res.StatusCode != 200 {
-		if res.StatusCode >= 500 {
-			return c, "definitive", "refresh_unavailable"
-		}
-		switch siwcErrorCode(body) {
-		case "invalid_client":
-			return c, "definitive", "siwc_client_invalid"
-		default:
-			if siwcDeadRefreshCodes[siwcErrorCode(body)] {
-				return c, "definitive", "siwc_signin_required"
+		if res.StatusCode >= 400 && res.StatusCode < 500 {
+			code := siwcErrorCode(body)
+			if code == "invalid_client" {
+				return c, "terminal", "siwc_client_invalid"
+			}
+			if siwcDeadRefreshCodes[code] {
+				return c, "terminal", "siwc_signin_required"
 			}
 		}
-		return c, "definitive", "refresh_rejected"
+		return c, "unknown", "refresh_outcome_unknown"
 	}
 	if err != nil || len(body) > 64*1024 {
 		return c, "unknown", "refresh_outcome_unknown"

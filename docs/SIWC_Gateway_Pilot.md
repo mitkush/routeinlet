@@ -144,15 +144,24 @@ with no scope. An expired access token at startup is refreshed instead of failin
   even if the plan scope disappeared, which then reports `scope_missing`.
 - `invalid_grant`, `invalid_refresh_token`, `token_expired`, `refresh_token_expired`,
   `refresh_token_invalidated` and `refresh_token_reused` mean the login is
-  unusable: every request then returns 401 `siwc_signin_required`. Sign in
-  again with a new standalone profile. `invalid_client` returns `siwc_client_invalid`.
-- A marker file records a refresh in flight. If the outcome is unknown (a
-  connection lost after sending, or a malformed success), the marker stays and
-  the refresh token is **never replayed**, including after a restart, because a
-  replay can revoke the whole session. Requests continue while the current access
-  token is usable, then report `refresh_outcome_unknown`. Sign in again.
-- A refresh that never reached the server (DNS or connection failure) or got a
-  server error is retried on a later request; a still-usable token keeps working.
+  unusable: every request then returns 401 `siwc_signin_required`.
+  `invalid_client` returns `siwc_client_invalid`. This state is saved as
+  `auth/.signin-required`, so requests waiting for the refresh lock, other
+  processes and restarts never send the dead token again; `start-siwc` refuses
+  to start on such a profile. Sign in again into a new profile.
+- A marker file records a refresh in flight. If the outcome is unknown, the
+  marker stays and the refresh token is **never replayed**, including after a
+  restart, because a replay can revoke the whole session. Unknown means: a
+  connection lost after sending, a malformed success, **any 5xx** (it can arrive
+  after the server already rotated the token) and any 4xx other than the
+  dead-token codes above. Requests continue while the current access token is
+  usable, then report `refresh_outcome_unknown`. Sign in again. A rare server
+  error can therefore require a new sign-in; this is deliberate.
+- Only a refresh that never reached the server (DNS or connection failure) is
+  retried on a later request; a still-usable token keeps working meanwhile.
+- `earliest_refresh_at` is never violated. Inside the five-minute window a
+  usable token waits quietly; an expiring, expired or rejected token reports
+  `refresh_too_early` without sending a refresh.
 - When OpenAI rejects an access token with 401, that request fails without a
   retry and the next request refreshes first.
 

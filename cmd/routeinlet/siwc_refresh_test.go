@@ -157,8 +157,100 @@ func TestSIWCRefreshDeadTokenRequiresSignIn(t *testing.T) {
 			t.Fatal("dead refresh token retried or credential rewritten")
 		}
 		if _, err := os.Stat(s.markerPath()); !os.IsNotExist(err) {
-			t.Fatal("definitive answer left a marker")
+			t.Fatal("terminal answer left the in-flight marker")
 		}
+		if b, err := os.ReadFile(s.signinPath()); err != nil || strings.TrimSpace(string(b)) != "siwc_signin_required" {
+			t.Fatal("terminal state not saved")
+		}
+	}
+}
+
+// Review finding: callers waiting for the refresh lock kept refreshing after
+// a terminal answer. Only the first may send the dead token.
+func TestSIWCWaitingCallersRespectTerminalState(t *testing.T) {
+	s, _ := siwcProfile(t, 0)
+	var calls atomic.Int32
+	s.client = &http.Client{Transport: siwcRoundTrip(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		return siwcReply(400, `{"error":"refresh_token_reused"}`), nil
+	})}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if code := s.ensureFresh(); code != "siwc_signin_required" {
+				t.Error(code)
+			}
+		}()
+	}
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("dead refresh token sent %d times", calls.Load())
+	}
+}
+
+// Review finding: the terminal state lived only in memory, so a restart (or
+// another process) sent the dead token again.
+func TestSIWCTerminalStateSurvivesRestart(t *testing.T) {
+	for _, body := range map[string]string{"siwc_signin_required": `{"error":"invalid_grant"}`, "siwc_client_invalid": `{"error":"invalid_client"}`} {
+		s, _ := siwcProfile(t, 0)
+		calls := 0
+		client := &http.Client{Transport: siwcRoundTrip(func(*http.Request) (*http.Response, error) {
+			calls++
+			return siwcReply(401, body), nil
+		})}
+		s.client = client
+		first := s.ensureFresh()
+		c, _ := loadSIWC(s.profile)
+		restarted := newSIWCSession(s.profile, c, 2, time.Minute)
+		restarted.client = client
+		if code := restarted.ensureFresh(); code != first || calls != 1 {
+			t.Fatalf("restart retried a dead login: %s %s calls=%d", first, code, calls)
+		}
+		if restarted.savedLoginState() != first {
+			t.Fatal("startup check would not see the saved state")
+		}
+	}
+}
+
+// Review finding: an expiring or rejected token bypassed earliest_refresh_at.
+func TestSIWCRefreshNeverSentBeforeEarliest(t *testing.T) {
+	for name, setup := range map[string]func(s *siwcSession){
+		"expiring token": func(s *siwcSession) { s.credential.ExpiresAt = time.Now().Add(time.Minute) },
+		"expired token":  func(s *siwcSession) { s.credential.ExpiresAt = time.Now() },
+		"rejected token": func(s *siwcSession) { s.forceRefresh = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, path := siwcProfile(t, time.Hour)
+			future := time.Now().Add(time.Hour)
+			disk := siwcDisk(t, path)
+			disk["earliest_refresh_at"] = future.UTC()
+			b, _ := json.Marshal(disk)
+			os.WriteFile(path, b, 0600)
+			s.credential, _ = loadSIWC(s.profile)
+			setup(s)
+			calls := 0
+			s.client = &http.Client{Transport: siwcRoundTrip(func(*http.Request) (*http.Response, error) { calls++; return siwcReply(200, siwcRotated), nil })}
+			if code := s.ensureFresh(); code != "refresh_too_early" || calls != 0 {
+				t.Fatalf("code %s, %d refresh calls before earliest_refresh_at", code, calls)
+			}
+			if _, err := os.Stat(s.markerPath()); !os.IsNotExist(err) {
+				t.Fatal("too-early check left a marker")
+			}
+		})
+	}
+	// Inside the proactive window, a usable token simply waits.
+	s, path := siwcProfile(t, 3*time.Minute)
+	disk := siwcDisk(t, path)
+	disk["earliest_refresh_at"] = time.Now().Add(time.Hour).UTC()
+	b, _ := json.Marshal(disk)
+	os.WriteFile(path, b, 0600)
+	s.credential, _ = loadSIWC(s.profile)
+	s.client = &http.Client{Transport: siwcRoundTrip(func(*http.Request) (*http.Response, error) { t.Fatal("refreshed early"); return nil, nil })}
+	if code := s.ensureFresh(); code != "" {
+		t.Fatal(code)
 	}
 }
 
@@ -166,6 +258,11 @@ func TestSIWCRefreshUnknownOutcomeNeverReplays(t *testing.T) {
 	for name, reply := range map[string]func() (*http.Response, error){
 		"connection reset":  func() (*http.Response, error) { return nil, errors.New("connection reset by peer") },
 		"malformed success": func() (*http.Response, error) { return siwcReply(200, `{"access_token":"new-access"}`), nil },
+		// A 5xx can arrive after the server already rotated the token.
+		"server error 502": func() (*http.Response, error) { return siwcReply(502, ""), nil },
+		"server error 503": func() (*http.Response, error) { return siwcReply(503, `{"error":"temporarily_unavailable"}`), nil },
+		// An unexpected 4xx does not prove the token was not consumed either.
+		"unexpected 400": func() (*http.Response, error) { return siwcReply(400, `{"error":"invalid_request"}`), nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, path := siwcProfile(t, 0)

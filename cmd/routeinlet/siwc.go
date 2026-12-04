@@ -540,6 +540,9 @@ func startSIWC(profile string) error {
 		return errors.New("funding_unverified")
 	}
 	s := newSIWCSession(profile, c, concurrency, idle)
+	if state := s.savedLoginState(); state != "" {
+		return errors.New(state)
+	}
 	// An expired access token is refreshed here instead of failing startup.
 	if code := s.ensureFresh(); code != "" {
 		return errors.New(code)
